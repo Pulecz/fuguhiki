@@ -1,0 +1,82 @@
+# fuguhiki
+
+A security second look at code that LLM coding sessions wrote and called "tested and working". It runs the scanners
+a coding session never runs by itself, then a separate `claude -p` reviewer that is never shown the author's claims,
+and keeps every finding in a private store on your machine. It also reviews changes in projects you do not control.
+
+**It has not earned trust yet.** LLM sessions wrote it, and its reviewers were measured on a few labelled sets by the
+same model family. An empty report never means "safe". Cite a result no more strongly than that.
+
+## What it never does
+- It never runs the code it audits outside a sandbox: upstream and fork code is read as data, never built or run.
+- It never merges or pushes anything.
+- It never lets a model's verdict clear a flag that a deterministic rule raised.
+- It never shows the reviewer the author's "tests pass" claims: no CLAUDE.md, DESIGN, journal or commit message.
+- It never calls a model on a timer. Every review is started by hand, and `--plan` shows its size in tokens
+  first, calling nothing.
+
+## Two modes
+- **Your own projects.** `own floor` runs the scanners (gitleaks, osv-scanner, shellcheck, zizmor, actionlint,
+  eslint, deno lint) over a project at a commit. `own review` runs the sandboxed reviewer over a commit range or the
+  whole tree, `own fuzz` runs a project's cargo-fuzz targets, and `own fast` is a pre-commit pass. `own gate` and
+  `own stamp` say whether a release may go out and write a stamp a release check can verify.
+- **Changes you did not write.** `audit` reviews an upstream commit range behind a deterministic prefilter and
+  writes a draft report. `pr` reviews a stranger's pull request in fuguhiki's own mirror before anyone reads or runs
+  it.
+
+In the own mode, findings, raw model output and run logs stay in `~/.local/state/fuguhiki/own/`, and the terminal
+shows statuses, counts and finding ids, never finding text. The other mode writes its report where `--out` says.
+
+## Platforms
+Arch Linux only. The code assumes Arch, not only the docs:
+- every scanner runs from `/usr/bin`, so a copy elsewhere cannot stand in for it;
+- versions are read from pacman;
+- the sandbox mirrors Arch's filesystem and the AUR's Claude Code package.
+
+Elsewhere:
+- **Other Linux distributions** are not supported yet. Debian, Ubuntu and Fedora package none of osv-scanner,
+  zizmor, actionlint, deno and cargo-fuzz.
+- **macOS, FreeBSD and native Windows** are not supported. They have no bubblewrap, so there is no sandbox, and
+  without the sandbox there is no review.
+- **WSL 2 running Arch** is untested.
+
+`RESEARCH_platforms.md` lists every dependency per platform, with its version as of 2026-12-17.
+
+## Install
+```
+pacman -S --needed python git bubblewrap gitleaks osv-scanner shellcheck zizmor actionlint eslint deno cargo-fuzz
+```
+- `shellcheck-bin` from the AUR can stand in for `shellcheck`, without its Haskell libraries.
+- `cargo-fuzz` is needed only for `own fuzz`.
+- The reviewer needs the `claude` command line from the AUR's `claude-code` package, logged in to a Claude
+  subscription. The sandbox binds that package's `/opt/claude-code`, so the native installer's copy under
+  `~/.local` is not seen.
+- API-key billing is off unless `~/.config/fuguhiki/billing.toml` turns it on (`contrib/billing.toml.example`).
+
+Run it from a checkout: `python -m fuguhiki --help`, then `python -m fuguhiki own --help`. A project is described by
+a profile; its template is `contrib/profile.toml.example`.
+
+## Why not ...
+Open tools that do part of this, from a survey of 2026-10-23; none was installed or run for it. Each by its own
+description:
+- [claude-code-security-review](https://github.com/anthropics/claude-code-security-review): Claude reviews a pull
+  request's changed files, then a second pass drops likely false positives; for trusted pull requests only.
+- [Vulnhuntr](https://github.com/protectai/vulnhuntr): Claude follows user input through a Python repository's call
+  chain, its harness fetching each function the model asks for.
+- [GuardDog](https://github.com/DataDog/guarddog): heuristics for malicious PyPI, npm and Go packages, no LLM.
+- [aur-sleuth](https://github.com/mgalgs/aur-sleuth): an LLM reviews an AUR package's files before makepkg;
+  upstream sources are out of its scope.
+
+Here, differently: a flag from a deterministic rule that no model verdict can clear, a reviewer that never sees the
+author's claims and runs in a sandbox, and a release stamp another tool can verify.
+
+## Details
+`DESIGN.md` holds the design and the decisions behind it, and `JOURNAL.md` what changed and why. Each command's
+`--help` lists its options.
+
+## Feedback
+Tell us where it misses something or gets in the way: https://git.pulec.foo/fuguhiki/issue-new.html. The form is
+moderated, and no response time is promised.
+
+## License
+GPL-3.0-or-later (`LICENSE`).

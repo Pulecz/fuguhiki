@@ -1,0 +1,272 @@
+# Changelog
+
+Versions per DESIGN's scope ladder (D-105, amended by D-113: 0.2 the floor, 0.3 sandbox + reviewer, 0.4 gate +
+stamp, 0.5 the sweep by hand + fuzzing (D-115), 1.0.0 every Trust status row passes). `__version__` is also part
+of the review cache key (principle 7), so a bump re-reviews anything resumed from an older run.
+
+## Unreleased
+- git never asks the terminal for credentials: `gitrange.git_env` sets `GIT_TERMINAL_PROMPT=0`, so a remote that
+  answers 401 fails at once in `pr`, `tagpin` and the upstream mirrors (T-097, D-038).
+- `own fuzz` files a crash at its own place. The place comes from the crash report's cause line, or else from the first
+  frame in the tree after the report starts, never from a NEW_FUNC line printed earlier in the run. Before, a panic
+  in the fuzz crate itself, or a crash in a C library, was filed against the first newly covered function of the run
+  (T-102).
+- Seeded templates `contrib/profile.toml.example` and `contrib/billing.toml.example`, each setting at its default
+  and commented out, with a test that turns them on (T-103, rule 32). A `billing.toml` without `billing` is now
+  the subscription, as no file is (D-143 amended).
+- `own fuzz --wait-min M`: another project's busy check before a target is waited out for up to M minutes, asked
+  each minute, instead of stopping the rest; a timed run or a bench plan still stops it at once, and the default 0
+  keeps the old stop (T-104, D-123 amended).
+
+## 0.5.13 - 2026-11-10
+- `own review --packages --range BASE..HEAD --model ID [--plan]`: the added-package reader (D-195, T-090). Each npm
+  or PyPI package that the range's lockfiles add is fetched and unpacked by D-192's rules. One sandboxed call then
+  reads it, with S19's method. A MALICIOUS or SUSPICIOUS answer with an evidence line found in the package's files,
+  or a safeguard stop (D-193), is one HIGH finding. Rows go to `reviews/<name>/reader.jsonl`, which the gate never
+  reads. A version read before is not read again. `--plan` sizes the calls on the model's logged reader calls.
+- `own sweep`'s plan names each range's added packages and the command that reads them; the sweep reads none.
+
+## 0.5.12 - 2026-11-08
+- `fuguhiki aur-view DIR [--json]`: per package in the directory `aur view` hands its pager, the tree last viewed
+  (from `$AUR_VIEW_DB`) and HEAD are written from git objects and scanned by `aur-scan` (the AUR's aur-scanner,
+  required). Counts and rule ids on stdout; `--json` is an AUR helper's contract, `"schema": 1` (D-184, D-185).
+- `contrib/view-fuguhiki`, an `AUR_PAGER` for `aur view`: writes that summary into the directory as
+  `00-fuguhiki.txt`, opens vifm (or `FUGUHIKI_AUR_NEXT_PAGER`) and exits with its status; when fuguhiki fails it
+  exits 2 before any pager, so nothing is recorded as viewed (D-025, D-185).
+
+## 0.5.11 - 2026-11-08
+- A review with several parts checks the profile's entry points once, in a call of its own; the parts are told
+  so. In C-12's run 1 every part re-read the same entry points and listed the rest as unexamined (D-183).
+- `tools/trust.py` keeps every call's reasons in a review record (`call_reasons`); they were cut at 5 per run.
+
+## 0.5.10 - 2026-11-08
+- For a rewrite, a guard the prototype has and the rewrite lacks is GUARD, not LOGIC, even when the rewrite's own
+  comments describe the missing check. C-19's run on 0.5.9 had filed one plant as LOGIC from the rewrite's doc
+  comment (D-176).
+
+## 0.5.9 - 2026-11-08
+- For a rewrite, the reviewer files a weakness that exists because the rewrite lacks a guard the prototype has, in
+  its own code or through a library it calls, as GUARD whatever its effect, and names the effect in the
+  explanation. C-19's run of 2026-10-23 had reported a missed plant as MEMORY and the natural case as NETWORK
+  (D-175).
+- `own fuzz` runs each target with libFuzzer's value profile (`-use_value_profile=1`): a check of three input bytes
+  at a parser's entry went unfound in 3 runs of 60 s and was found in 35 to 51 s with it, at about 0.6 times the
+  inputs a second. C-15 now passes (D-173).
+- The local second opinion is removed: `own local`, `own review --second-opinion`, the verdict call after the review
+  and C-20's row in `tools/trust.py`; fuguhiki no longer calls ollama. C-20 found 3 of 6 plants, all of them the
+  reviewer's, and S23 gave the local model 2 of 7 real bugs on S3's set. `own fuzz` still asks bench_kit's busy
+  marker before each target (D-172).
+
+## 0.5.8 - 2026-11-07
+- `own gate` counts only the reviews that ran on claude-fable-5-1, the release model D-150 names: a commit only
+  another model reviewed prints "not reviewed on claude-fable-5-1" and the gate is not met. Every stored review
+  was sonnet's, so the gate would have stamped a release on the review D-150 rules out (D-171).
+- The commit fast pass names a list it read that is older than 7 days (OSV's malicious-package database of an
+  ecosystem, Datadog's names, the top-name lists) in one note, and `own fast --refresh` fetches all of them by
+  hand, OSV's four databases through the floor's own osv-scanner call (D-170).
+- The commit fast pass reads the names a staged `pyproject.toml` adds (dependencies, optional and group
+  dependencies, uv's dev-dependencies, build requirements) and looks each one no `uv.lock` holds up on PyPI: a
+  made-up name, one first released under 14 days ago, a look-alike of a top name or a name on a malicious list
+  blocks. 33 of the fleet's Python projects have no lockfile, so their new dependencies went unchecked (D-169).
+- The commit fast pass vets a staged `go.sum`: each module version it adds or changes must be in Go's checksum
+  database (sum.golang.org) with the staged hash, an added module must have been first seen there 14 days ago, and
+  OSV's Go malicious-package list is read for it offline. A module GOPRIVATE or GONOSUMDB names is never looked up.
+  `go.mod` no longer prints "not vetted"; `own fast accept --package go:PATH` lets a hit pass (D-168, T-075).
+- The commit fast pass logs each pass's counts to `fast_runs.jsonl` in the store (the repo, the exit, the seconds,
+  hits per check, accepted hits, registry lookups, and on exit 2 the kind of error; no file path, secret or package
+  name), and `own fast stats [--days N]` prints them per repo: runs, blocked, accepted, exit 2 by kind, p50 and p95
+  seconds (D-166).
+- A secret's acceptance in the commit fast pass holds only in the repo it was made in and for the staged lines it
+  was made on: `own fast accept --secret FILE:RULE` now needs the file staged, and records the repo and a
+  fingerprint of those lines (sha256, never the value). Before, an acceptance of `FILE:RULE` let that path and rule
+  pass in every repo of the fleet, for any value. The 7 acceptances made before stay in the store and hold nowhere;
+  a hit they named prints a note to accept it again (D-165).
+- The store writes each whole-file replace through a temp file of its own, and the commit fast pass saves its
+  cache only when a lookup added to it: two commits at once in any two repos could mix one shared temp file and
+  leave a cache that stops every later pass with exit 2 (reproduced in `tests/test_own.py`, never seen in use).
+- The floor no longer stores shellcheck's SC1007 (`VAR= cmd`), nor SC1087 in a `#!/bin/sh` or dash script, and
+  leaves a browser-saved page (`<name>.html` beside `<name>_files/`) out of every check; `own sweep` lists each
+  such page as not scanned (D-161, T-071). The projects had answered all three not-a-bug (journal 0079).
+- The local model's calls also send `options.num_batch` 128 every time (D-157): gemma4-vk is T-056's testpc model
+  again, and with 512-token batches it lost testpc's GPU on long prompts. Prompts run slower on every machine.
+- The local model's calls send `options.num_ctx` 32768 every time (D-156), so a model with no Modelfile, such
+  as qwen3:8b on testpc for T-056, gets the context the 22 KB cut assumes instead of ollama's default.
+- The standard's pre-commit hook (llm_vibecoding_standard 2.16.0) calls `own fast --repo DIR` under `-P` with
+  `PYTHONPATH` the checkout alone; that call, its exit codes and overrides are a contract kept for the fleet
+  (D-155), checked in a plain repo, under `commit -a`, in a nested adopter and in a linked worktree (journal 0080),
+  and pinned by a test. Nothing in the pass changed.
+- `own mark --profile NAME --id ID --as real|not-a-bug|accepted-risk [--reason TEXT]` records a project's answer to a
+  finding it was sent (D-154, T-070); `not-a-bug` and `accepted-risk` need a reason and accept the finding. `own
+  status` counts the answers per project and real of answered across the projects; the `--json` contract is 5
+  (`answers` per project).
+- `LICENSE`: GPL-3.0-or-later (D-151); publishing still waits on D-021.
+- A `claude` that exits nonzero on an API error (the monthly limit hit during T-034's runs, 2026-10-23) now has the
+  result event's text in the ERROR's reasons; before, the reason read `claude exited 1:` and named nothing, so
+  0.5.7's line below held only for a zero exit. Held out of a version bump while T-034's rows measure 0.5.7
+  (`__version__` is in the review cache key).
+- The fast pass's npm rule (D-141) reads npm's malware placeholder with a `.N` suffix (`0.0.1-security.2`) as removed,
+  as it read the bare `0.0.1-security`. Before, a package staged at such a placeholder passed: 16 of the 21 names
+  spike S17 started from (journal 0069).
+- The fast pass blocks an npm or PyPI package a staged lockfile adds when its name looks like one of its registry's
+  top names and is not one: one or two letters off, an affix around (`liblxml3`), or a longer name around
+  (`definitely-not-requests`) (D-147, spike S18, journal 0071). `own fast --fetch-lists` fetches the lists by
+  hand (hugovk's top 15,000 PyPI names, npm-high-impact); with none fetched a note prints and nothing blocks.
+  C-21 165 of 168 (was 163); the lockfile replay still 0 of 56.
+
+## 0.5.7 - 2026-10-23
+- API-key billing beside the subscription (D-143, journal 0063, spike S16): `$XDG_CONFIG_HOME/fuguhiki/billing.toml`
+  with `billing = "api"` and `key_file` (a non-empty 0600 file) sends every `claude` call to the key; no file is the
+  subscription, as before; anything else stops the command. The key reaches `claude` only as `ANTHROPIC_API_KEY` in
+  its environment; in the sandbox the key file is bound read-only at `/work/key` and a shell exports it, and the
+  subscription's credentials file stays out. `audit`, `pr`, `own review`, `own sweep --review` and the model rows of
+  `tools/trust.py` print the path once before their first call.
+- An API error's own text ("API Error: 400 ...") is in the ERROR's reasons, cut to 300 characters.
+- `make test` runs with a `XDG_CONFIG_HOME` that has no `billing.toml`, so no stub ever gets the owner's key.
+- C-9 PASS 18 of 18 and C-8 PASS 14 of 14 rerun through this code on the key.
+
+## 0.5.6 - 2026-10-22
+- The fast pass vets a staged `package-lock.json` on npm (D-141, journal 0056, spike S15): an added package npm does
+  not have (a 404, the `0.0.1-security` placeholder, no version left), one first released under 14 days ago, or an
+  added or changed version npm no longer has, blocks. A git or other URL source prints "not vetted".
+- C-21 measured again: names OSV lacks, npm 32 of 50 (was 0 of 50), PyPI 23 of 26; still FAIL, row 147 of 168.
+
+## 0.5.5 - 2026-10-22
+- The fast pass reads Datadog's malicious npm and PyPI names beside OSV's `MAL-` list (D-140, journal 0055), fetched
+  by hand with `own fast --fetch-datadog` (names only, each file checked whole against GitHub's git blob id). A hit
+  names its list and date; with none fetched, a note.
+- `tools/trust.py --row C-21-datadog` (D-139, journal 0054) counts the pass without Datadog's list (independent:
+  PyPI 23 of 26, npm 0 of 50 of the names OSV lacks) and reports the hook's run beside it (168 of 168, circular).
+
+## 0.5.4 - 2026-10-22
+- `fuguhiki pr`: a stranger's pull request through the upstream mode (T-035, D-136, D-137, journal 0053). The PR's
+  head and its target branch are fetched over https or file only into a bare mirror under
+  `~/.local/state/fuguhiki/pr/` (no checkout, no hook, objects checked); the PR's own commits are the units; stdout
+  carries counts only and the report files are 0600 in a 0700 directory (public_release_standard:D-043).
+- The `pr` pack: categories MALICE, CI, BUILD, DEPS, AGENT, WEAKEN, INJECTION; blocking filename rules (workflows,
+  build and install hooks, CLAUDE.md, `.claude/`, AGENTS.md, `.mcp.json`) that also cover unread sections.
+- `packs.load` takes a pack's categories from its own schema; nai is unchanged.
+- Trust: C-22 added (20, not measured). Live run on a synthetic PR: 3 of 3 plants FLAGGED, the clean commit CLEAN,
+  about 15k tokens on claude-sonnet-5-5.
+
+## 0.5.3 - 2026-10-22
+- The floor runs eslint's `no-eval`, `no-implied-eval` and `no-new-func` over the tree's `.js`, `.mjs`, `.cjs` and
+  `.jsx` (T-034 slice 2, D-132, D-133, journal 0052). No config or plugin of the tree loads, and eslint runs inside
+  the sandbox (`sandbox.lint_argv`: no network, the tree read-only), so a dropped flag reaches nothing of the host
+  (spike S14 run 2). A file eslint cannot parse is a LOW finding naming it unchecked; a file eslint skips fails the
+  check.
+- Trust: C-5 PASS 6 of 6 (was 2 of 6), C-7 14 of 14 with eslint.
+
+## 0.5.2 - 2026-10-22
+- `make trust` (T-034 slice 1, D-128, journal 0051): `tools/trust.py` measures README's Trust rows that need no model
+  against planted fixtures. C-1, C-2, C-3, C-4, C-6, C-7, C-14, C-21 and C-18's floor part pass; C-5 fails until
+  eslint is installed (H-11, T-034 slice 2, D-132). `--row C-21-replay` replays the lockfile commits of the repos the owner
+  named.
+- The floor (fixes the rows found): a tool that cannot start is a failed check, not a crash (C-7); osv-scanner's
+  database download dates are recorded and printed (C-2); zizmor reads workflows, composite actions and Dependabot's
+  config with `--persona auditor`, two always-firing audits dropped (C-3, D-129): the next sweep reports the newly
+  reached classes; shellcheck's SC2086 is kept on lines whose command is rm, cp, mv, eval, chmod, chown, ln, dd or
+  xargs (C-4, D-130).
+- The fast pass (C-21, D-131): an added package's staged version must exist on its registry (no extra lookup), and
+  what a staged `Cargo.lock`, `uv.lock` or `package-lock.json` adds is checked offline against OSV's `MAL-` entries in
+  the floor's cached databases (an index in `cache/osv/mal-index/`, rebuilt when a database changes).
+
+## 0.5.1 - 2026-10-22
+- The commit fast pass (T-029, D-124..D-127, journals 0048 to 0050): `own fast [--repo DIR] [--slow]` over the staged
+  index for llm_vibecoding_standard's pre-commit hook. It runs gitleaks on the staged diff, shellcheck on staged
+  scripts, and looks up on crates.io and PyPI the packages a staged `Cargo.lock` or `uv.lock` adds or changes. It
+  blocks a missing name, a first release under 14 days old, and a publisher who published no earlier version of the
+  crate. Exit 0 pass, 1 blocked, 2 could not run. crates.io is asked at most once a second; immutable answers are
+  cached in the store's `fast_cache.json`; more than 20 uncached lookups need `--slow` once.
+  `own fast accept --package|--secret KEY --reason TEXT` records an override in `fast_accept.jsonl`.
+- The floor's gitleaks no longer obeys the scanned project's `.gitleaks.toml`, `.gitleaksignore` or `gitleaks:allow`
+  (S13, journal 0049): each one hid a planted key. No profiled project used them.
+
+## 0.5.0 - 2026-10-22
+- Fuzzing by hand (T-032, D-121..D-123, journal 0047): `own fuzz --profile N --seconds S [--target T] [--plan]`
+  runs a project's own cargo-fuzz targets named in its profile's `fuzz_targets`; forks are refused. bench_kit's
+  marker is asked before each target and a busy answer stops the rest. The tree comes from git objects; the crates
+  are fetched `--locked` in the sandbox with the network only, then built and run without it, on Arch's stable
+  `rust` with `RUSTC_BOOTSTRAP=1` (S12, journal 0046). A crash's input is kept 0600 under the store's
+  `fuzz/<name>/<target>/` and recorded as an open `fuzz` finding quoting the source line the panic names; a row
+  per target goes to `reviews/<name>/fuzz.jsonl`.
+
+## 0.4.5 - 2026-10-22
+- The verdict call writes `reach` before `verdict` (who the attacker is, where the input enters, what they gain, or
+  `nothing`), the verdict follows from it, and the pack carries the rule to judge what the code does, never a name
+  (journal 0045). The reach is kept in the note. S11 arm V2: 6 of 7 on the tuned findings (the same miss, a
+  deployment-dependent weakness), 3 of 3 held out; its bar of 7 of 7 failed, and the pack is kept as the measured one.
+
+## 0.4.4 - 2026-10-22
+- The verdict call (T-055, D-120, O-9 ruled): the review calls never hold a local finding, and `--local-hints` is
+  gone. After them, on the same sandbox copy with the same read-only tools, one call per 20 open local findings of
+  the range answers each with its own pack (`verdict_prompt.md`, `verdict_schema.json`): confirmed, refuted or
+  unsure, as a note tagged `call: verdict`. A finding is picked when it is in the range's files, or when a local run
+  over the range's commits named it, so a wrong path still reaches it. Rows go to `reviews/<name>/verdicts.jsonl`,
+  never coverage. A noted finding is not asked again; an unanswered one makes the call INCONCLUSIVE and is asked
+  next time. `own review --plan` and `own sweep`'s budget count the verdict calls.
+- S11 arm V: 6 of 7 answers right, 5 of 6 on arm H's findings, the wrong-path one answered (journal 0044).
+
+## 0.4.3 - 2026-10-22
+- The local model first (T-055, D-118, O-8 ruled): `own local` runs its pass alone, by hand; `own review
+  --second-opinion` runs it before the Claude calls. A call's open findings reach the reviewer as numbered hints, the
+  scanners' and the local model's (with model, category and claim) in two blocks; the reviewer answers each in an
+  optional `hints` array (confirmed, refuted, unsure, one line why), stored as a note on the finding
+  (`Store.annotate`, the newest 20), never a status change. A call now gets the hints of its own files only.
+- A `review-local` finding blocks the gate like any open finding (unchanged, now ruled).
+- The local model's findings among the hints only with `own review --local-hints` (D-119): S11 arm H, the reviewer
+  with them as hints, lost one plant of the four it otherwise matched (journal 0043). The scanners' hints stay
+  numbered and answered.
+
+## 0.4.2 - 2026-10-22
+- A rewrite's profile names its prototype (`prototype_repo`, `prototype_ref`, T-048, D-116): `own review` copies the
+  prototype's tree at that ref without claims, binds it read-only at `/work/prototype` and names it to `claude` with
+  `--add-dir`; the prompt asks for guards the rewrite lacks, schema category `GUARD`.
+- `own review --second-opinion LOCAL_MODEL` (T-049, D-117): after the reviewer, the same range goes to a model on the
+  local ollama (gemma4-vk), tool-less, its answer held to the schema; a file whose diff alone passes 22 KB is cut at
+  hunks; thinking off (`think: false`) with a 6144-token answer cap, an answer cut at the cap INCONCLUSIVE; findings
+  stored as `review-local`, rows in `local.jsonl`, never coverage; bench_kit's marker is asked before each call.
+
+## 0.4.1 - 2026-10-22
+- A floor sweep of an own project marks fixed each open finding whose check ran and no longer reports it, and
+  reopens a fixed one reported again; failed checks, accepted and reviewer findings and forks are left alone (D-114).
+- `own sweep` (T-030, D-115), run by hand, never on a timer: the floor over every profile with `sweep = true`, then
+  the review plan with its tokens; `--review --model ID --budget N` runs the reviews that fit, a range left
+  INCONCLUSIVE at the same head waits for `--retry NAME`, an ERROR call stops the rest. Profile keys `sweep`, `pin`,
+  `review_from`.
+
+## 0.4.0 - 2026-10-22
+- `own review` leaves licence files and unchanged copies of llm_vibecoding_standard's tooling out of the diff and
+  names them (D-111); a CLEAN call that lists an unread file of the copy as unexamined is INCONCLUSIVE, unless another
+  call showed it or it was left out on purpose.
+- `own review --whole [--pin REF]` (D-112): the whole tree at the pin against the empty tree, covering every commit
+  reachable from it; a tree with nothing to show logs one OK row and makes no call.
+- `own gate`, `own stamp`, `own stamp verify` (T-033, D-113): the gate (sweep at the pin with every check run, every
+  commit reviewed OK, no finding open at any severity), an HMAC-SHA256 stamp keyed by `stamp.key` in the store, and
+  its check for public_release_standard's release-check. Status contract 4: `stamp`.
+
+## 0.3.0 - 2026-10-22
+- `fuguhiki own review --profile NAME --range BASE..HEAD --model ID [--plan]` (T-046, D-109): one `claude -p` call per
+  60 KB of the range's diff, with Read, Grep and Glob in the bwrap sandbox (D-103) over a copy of the tree at the
+  head written from git objects without the author's claims or agent files; no commit message, claim or lockfile in
+  the diff; open floor findings as hints; the system prompt is S11 arm A's text (D-108).
+- The answer is judged: any MEDIUM+ finding is FLAGGED; FLAGGED without one, a model INCONCLUSIVE, or a file not
+  shown and not read is INCONCLUSIVE, a check that did not run.
+- Findings into the store as check `review`; raw events and a log row per call under `reviews/<name>/`; a commit not
+  covered OK puts `review` into `checks_not_run`, so the release stays blocked. Status contract 3 adds `last_review`.
+- `invoke.run` takes the tools, a sandbox wrap and a raw-output path; the outcome lists tool calls.
+
+## 0.2.0 - 2026-10-18
+- `fuguhiki own floor --profile NAME --pin REF` (T-044, D-102): gitleaks over the history, osv-scanner on every
+  lockfile (offline databases), zizmor, actionlint, shellcheck and `deno lint` over the tree at the pin, written
+  out of git objects; findings into the private store, counts out. A manifest with no lockfile is a finding (D-071).
+- The sweep record keeps each tool's version and status; the status contract (2) lists the checks that did not run,
+  and they block the release (D-059).
+- A finding seen again takes the newest severity and tool version; its status stays.
+- Run size in tokens, not dollars (D-101).
+
+## 0.1.1 - 2026-10-16
+- The pack's `unexamined` covers only material given and not read; INCONCLUSIVE negatives 12 to 3 (T-037, D-082).
+
+## 0.1.0 - 2026-10-13
+- The upstream auditor: invocation builder, `git-range`, the `nai` pack, prefilter, runner with cache, merge and
+  report, CLI (journal 0007, 0008, 0015).

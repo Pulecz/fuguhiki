@@ -1,0 +1,44 @@
+# fuguhiki (public) - Design
+
+Design record of the public cut. fuguhiki's full record, with the runs behind each decision, is kept in the owner's
+private lab repository (D-214); every D-nnn id in the code and in these files is an id of that record. This file
+restates, under the same ids, the decisions a reader of this repository needs. `README.md` never claims more than
+this file backs.
+
+Status legend: DECIDED (D-nnn, date), UNDECIDED (open question named), REJECTED (reason).
+
+## 1. Why this exists, honestly
+LLM coding sessions write code and call it "tested and working". They rarely run the scanners that would contradict
+them, and a review by the same session reads its own claims. fuguhiki runs those scanners, then a second model as a
+reviewer that is never shown the author's account of the work, and keeps the findings out of every repository. It
+also reviews changes in projects the user does not control, behind a deterministic prefilter. It has not earned
+trust yet: LLM sessions wrote it, and its reviewers were measured on a few labelled sets by the same model family.
+
+## 2. Place in the ecosystem, non-goals
+For one person who audits their own projects and the upstream changes they depend on, on their own machine. It is
+not a hosted service, a CI product or a replacement for a human security review; an empty report never means
+"safe". The tools it was compared with are listed in `README.md` ("Why not ...").
+
+## 3. Owner constraints
+One owner, one workstation (Arch Linux), Claude Code on a subscription as the reviewer (D-030). The code was run on
+the owner's projects only; no other setup has been tried (D-221).
+
+## 4. Decisions ledger (restated from the lab's record)
+| id | date | decision |
+|----|------|----------|
+| D-030 | 2026-10-11 | Every `claude` call is billed to the subscription; an API key is an option only where a billing file turns it on. |
+| D-031 | 2026-10-11 | `claude -p` runs with an empty working directory outside the audited tree, under `env -i`, with `--safe-mode --setting-sources "" --strict-mcp-config --disable-slash-commands`; the billed model must equal the requested one. |
+| D-037 | 2026-10-12 | Models are full ids, never aliases; any informational notice or safety stop makes the unit INCONCLUSIVE; a timeout kills only the call's own process group. |
+| D-042 | 2026-10-12 | Pushes are the owner's only; a session never fetches, pushes or reads the remote. |
+| D-056 | 2026-10-13 | Deterministic rules come in two tiers: a BLOCKING rule forces FLAGGED and no model verdict clears it; an ADVISORY rule is a hint shown to the model and in the report. |
+| D-058 | 2026-10-16 | The owner's own code may be built and run, only in a sandbox (a throwaway copy, a fresh HOME, no network); upstream and fork code never runs. |
+| D-065 | 2026-10-16 | Findings live in a private store outside every repository, mode 600; a released repository carries only a stamp (version, date, counts, all triaged) that a release check verifies. |
+| D-078 | 2026-10-16 | CI workflows are checked by zizmor and actionlint. |
+| D-121 | 2026-10-22 | A Rust fuzz target builds with Arch's stable `rust` and `cargo-fuzz`, only inside the sandbox; no nightly toolchain is downloaded. |
+| D-133 | 2026-10-22 | eslint runs inside the sandbox: no network, the tree read-only, no credentials, `--no-config-lookup --no-inline-config`. |
+| D-210 | 2026-11-29 | deno lint runs inside the same sandbox with `--no-config`. |
+| D-214 | 2026-12-16 | fuguhiki goes public as a fresh repository seeded from the lab, every commit made through a gate; the lab is never pushed public. Against: two trees to keep in step. |
+| D-219 | 2026-12-17 | The seed: the package, its tests, the suite's tools, `contrib/`, the Makefile and the standard's files; the lab's records, spikes, measurement sets and private review page stay out. |
+| D-220 | 2026-12-17 | The seed's release-check hits: placeholder homes and addresses moved to the forms the check allows; 4 hits that are not private data (the sandbox's own home directories, 3, and a test's planted read of one, 1) ruled in `.release-check`, each with its reason and an exact count. |
+| D-221 | 2026-12-17 | Arch Linux only; other distributions unsupported for now, macOS, FreeBSD and native Windows unsupported (no bubblewrap), WSL 2 running Arch untested. |
+| D-225 | 2026-12-19 | This repository is written by the lab's `tools/public-sync.py` from the lab's HEAD, which deletes nothing; its own files are CLAUDE.md, DESIGN.md, JOURNAL.md, `docs/journal/` and `.auditer-stamp` (journal 0173). A commit is made only through a gate that runs public_release_standard's release-check on the candidate and refuses a private-data, wording or identity failure, or an unruled project name. |

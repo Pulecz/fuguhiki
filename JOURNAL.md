@@ -1,0 +1,9 @@
+# fuguhiki (public) - journal
+
+What was done here and why, one entry per change that is more than a typo. fuguhiki's own history is in the private
+lab; this journal starts with the public cut.
+
+## Index (newest first)
+| #    | date       | title | commits | decisions |
+|------|------------|-------|---------|-----------|
+| 0000 | 2026-12-19 | The first public cut, fuguhiki 0.5.13 | root | D-214, D-219, D-221, D-225 |

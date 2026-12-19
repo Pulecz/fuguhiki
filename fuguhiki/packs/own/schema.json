@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings", "unexamined"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["CLEAN", "FLAGGED", "INCONCLUSIVE"]},
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["category", "severity", "file", "evidence", "attacker", "explanation"],
+        "properties": {
+          "category": {"type": "string",
+            "enum": ["COMMAND", "PATH", "WEB", "IPC", "NETWORK", "DESERIAL", "MEMORY", "SECRETS", "LOGIC", "INJECTION", "GUARD"]},
+          "severity": {"type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"]},
+          "file": {"type": "string"},
+          "evidence": {"type": "string"},
+          "attacker": {"type": "string", "enum": ["web page", "server", "peer", "local process", "webview content", "unknown"]},
+          "explanation": {"type": "string"}
+        }
+      }
+    },
+    "unexamined": {"type": "array", "items": {"type": "string"}},
+    "hints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["n", "verdict", "reason"],
+        "properties": {
+          "n": {"type": "integer"},
+          "verdict": {"type": "string", "enum": ["confirmed", "refuted", "unsure"]},
+          "reason": {"type": "string"}
+        }
+      }
+    }
+  }
+}

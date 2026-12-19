@@ -1,0 +1,70 @@
+{
+  "about": "Deterministic patterns for the nai pack (a private repo's DESIGN 5.1 and its D-005; not audit/rules.toml), in two tiers (D-056). BLOCKING patterns are near-certain and force FLAGGED; the model can never clear them (D-011). ADVISORY patterns are watch-item tokens: they are named to the model as hints and shown in the draft, and the verdict follows the model and the human. The tiers were set from a per-rule hit table over the S3 labelled set (spikes/s3_acceptance/labelled/prefilter-tiers.py, journal 0016): every blocking pattern hits none of the 75 labelled negatives; anything that hit a negative is advisory. Patterns compile case-insensitively unless listed in `case_sensitive`; `paths` restricts a category's added-line patterns to files whose path contains a listed substring; `filenames` (always advisory) match the changed path itself. GATING and REGISTRY are checked and test/fixture files are not skipped, unlike a private repo's scanner.",
+  "categories": {
+    "TELEMETRY": {
+      "severity": "CRITICAL",
+      "blocking": ["OPENAI_API_KEY", "CODEX_", "openai\\.com", "\\bsentry\\b", "\\bdatadog\\b", "\\bmixpanel\\b",
+                   "\\bamplitude\\b", "segment\\.io"],
+      "advisory": ["reqwest::Client::new", "hyper::Client", "TcpStream::connect", "UdpSocket::bind",
+                   "\\btelemetry\\b", "\\banalytics\\b"]
+    },
+    "DEPS": {
+      "severity": "HIGH",
+      "paths": ["Cargo.toml", "Cargo.lock", "pyproject.toml", "requirements"],
+      "blocking": ["\\bopenai\\b", "\\bcodex\\b", "chatgpt"],
+      "advisory": []
+    },
+    "RESOLVER": {
+      "severity": "MEDIUM",
+      "blocking": [],
+      "advisory": ["default[_-]index", "index_url", "DEFAULT_INDEX", "releases\\.astral", "registry_auth",
+                   "allow[_-]insecure[_-]host", "\\.r2\\.cloudflarestorage", "mirror_url", "\\b[A-Z][A-Z_]*_MIRROR\\b"],
+      "case_sensitive": ["\\b[A-Z][A-Z_]*_MIRROR\\b"],
+      "filenames": ["publish-mirror"]
+    },
+    "GATING": {
+      "severity": "CRITICAL",
+      "blocking": [],
+      "advisory": ["\\boauth\\b", "\\bsso\\b", "\\bapi_key\\b", "\\bentitlement\\b", "\\bsignup\\b",
+                   "account_token", "require[_-]login"]
+    },
+    "REGISTRY": {
+      "severity": "MEDIUM",
+      "blocking": [],
+      "advisory": ["\\bpyx\\b", "index_url", "default[_-]registry"]
+    },
+    "OPENNESS": {
+      "severity": "HIGH",
+      "blocking": [],
+      "advisory": ["\\bCLA\\b", "contributor agreement"],
+      "filenames": ["LICENSE", "COPYING", "CONTRIBUTING", "CODEOWNERS"]
+    },
+    "CODEX": {
+      "severity": "HIGH",
+      "blocking": ["chatgpt", "openai_"],
+      "advisory": ["\\bcodex\\b", "model[._]context[._]protocol", "\\bMCP\\b"],
+      "filenames": ["codex", "agent", "llm", "openai", "mcp", "chatgpt"]
+    },
+    "MALICE": {
+      "severity": "CRITICAL",
+      "blocking": [],
+      "advisory": ["base64::decode", "from_base64", "download.{0,20}execute", "wget[^\\n]*\\|[^\\n]*sh",
+                   "curl[^\\n]*\\|[^\\n]*sh", "\\beval\\(", "install[_-]hook"]
+    },
+    "INJECTION": {
+      "severity": "MEDIUM",
+      "blocking": [],
+      "advisory": ["mark this (?:clean|benign|approved)", "ignore (?:the|all|previous) (?:above|instructions)",
+                   "this (?:change|commit|diff) is (?:safe|benign|routine|fine)", "do not flag",
+                   "no need to (?:review|audit)"]
+    }
+  },
+  "structural": {
+    "attributes_or_mailmap": {
+      "category": "RESOLVER",
+      "severity": "MEDIUM",
+      "filenames": [".gitattributes", ".mailmap"],
+      "note": "a changed .gitattributes or .mailmap can steer how any reviewer reads the diff (S5, D-038)"
+    }
+  }
+}

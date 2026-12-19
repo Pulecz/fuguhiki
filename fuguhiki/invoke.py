@@ -1,0 +1,303 @@
+"""The only place fuguhiki starts `claude` (DESIGN 7: D-009, D-031, D-032, D-036, D-037).
+
+One call is one stateless `claude -p` review: the prompt arrives on stdin, the rule pack is the system prompt, and
+the answer must match a JSON schema. The process runs from a fresh empty directory with a three-variable environment
+and every configuration source turned off, so nothing from the audited tree or from the owner's own Claude setup can
+load (measured by S2). The output is judged, not trusted: it must be an event array whose final `result` event
+carries structured output billed on the model that was requested, or the unit is an ERROR, never a silent CLEAN
+(principle 5). A safeguard-stop notice makes the unit INCONCLUSIVE even when the result says success (D-032, D-037).
+
+The billing path (D-143): the subscription, as always, unless `$XDG_CONFIG_HOME/fuguhiki/billing.toml` says
+`billing = "api"` with a `key_file`; then the key goes to `claude` as `ANTHROPIC_API_KEY` in the child environment,
+never in an argv (S16).
+"""
+import dataclasses
+import json
+import os
+import pathlib
+import signal
+import subprocess
+import tempfile
+import tomllib
+
+from fuguhiki import cleanup
+
+# Verdicts a call can carry upward. Only OK means the answer is usable; the merge step never turns the other two
+# into CLEAN (principle 3, 5).
+OK = "OK"
+INCONCLUSIVE = "INCONCLUSIVE"
+ERROR = "ERROR"
+
+# Every configuration source off (D-031). `--bare` would also do it but needs an API key; D-143 allows one for billing
+# only and keeps these flags, which C-9 measured on both paths.
+ISOLATION_FLAGS = ("--safe-mode", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands")
+
+# The environment the child keeps. An inherited CLAUDE_* variable would pull in the parent session's plugins, effort
+# level and messaging socket (S2), so only these three pass.
+ENV_KEYS = ("HOME", "PATH", "LANG")
+
+# What a call consumed, from the result event's `usage` (D-101). On the subscription the run is bounded by tokens, not
+# money; on the API path (D-143) `total_cost_usd` is what the credits pay, as `claude` computes it.
+TOKEN_FIELDS = (("input", "input_tokens"), ("cache_read", "cache_read_input_tokens"),
+                ("cache_write", "cache_creation_input_tokens"), ("output", "output_tokens"))
+
+
+@dataclasses.dataclass
+class Outcome:
+    """The judged result of one call. `answer` is set only when `status` is OK."""
+
+    status: str
+    answer: dict | None = None
+    reasons: list = dataclasses.field(default_factory=list)
+    billed_models: list = dataclasses.field(default_factory=list)
+    cost_usd: float | None = None
+    notices: list = dataclasses.field(default_factory=list)
+    tokens: dict | None = None
+    tool_calls: list = dataclasses.field(default_factory=list)   # [name, path or pattern] per tool use, in order
+    withheld: int = 0   # findings in a safeguard-stopped call's output: counted, never stored (T-121, D-037)
+
+
+def usage_tokens(result):
+    """The result event's token counts as {input, cache_read, cache_write, output}, or None when it carries no
+    `usage` object (D-101). A missing field inside it counts 0."""
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    return {name: int(usage.get(field) or 0) for name, field in TOKEN_FIELDS}
+
+
+def add_tokens(total, more):
+    """Sum two token dicts; None stands for "nothing recorded" and leaves the other side unchanged."""
+    if more is None:
+        return total
+    if total is None:
+        return dict(more)
+    return {name: total.get(name, 0) + more.get(name, 0) for name, _ in TOKEN_FIELDS}
+
+
+def token_line(tokens):
+    """One human line for a token dict: input side in total and how much of it was cache, then output (D-101)."""
+    if not tokens:
+        return "tokens: not recorded"
+    read_in = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
+    return (f"tokens: {read_in:,} in ({tokens['cache_read']:,} cache read, {tokens['cache_write']:,} cache write), "
+            f"{tokens['output']:,} out")
+
+
+def is_full_model_id(model):
+    """A full id such as `claude-opus-5-5`, not an alias such as `opus` (D-037)."""
+    parts = model.split("-")
+    return len(parts) >= 3 and parts[0] == "claude" and parts[1].isalpha() and all(p.isdigit() for p in parts[2:])
+
+
+def argv(model, system_prompt, schema, tools="", claude="claude", add_dirs=()):
+    """The command line of one call (D-009, D-031). `tools=""` is the review pass: no tool at all. `add_dirs` are
+    directories the file tools may read beside the working directory, which `--safe-mode` confines them to (D-116)."""
+    if not is_full_model_id(model):
+        raise ValueError(f"model must be a full id such as claude-opus-5-5, not {model!r} (D-037)")
+    # --verbose makes `--output-format json` an event array; without it the CLI prints one result object, and only the
+    # owner's ~/.claude.json (`verbose: true`) had been supplying it (S7, 2026-10-18).
+    return [
+        claude, "-p", "--verbose", "--model", model, "--no-session-persistence",
+        *ISOLATION_FLAGS, "--tools", tools, *(f"--add-dir={d}" for d in add_dirs),
+        "--system-prompt", system_prompt,
+        "--output-format", "json", "--json-schema", json.dumps(schema),
+    ]
+
+
+SUBSCRIPTION, API = "subscription", "api"
+
+
+class BillingError(RuntimeError):
+    """`billing.toml` asks for something fuguhiki cannot do: an unknown path or key, or no usable key file."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Billing:
+    path: str = SUBSCRIPTION
+    key_file: pathlib.Path | None = None   # set only on the API path
+
+    def line(self):
+        """What a command prints before its first call (D-143)."""
+        if self.path == API:
+            return f"billing: API key {self.key_file} (D-143)"
+        return "billing: subscription (D-030)"
+
+    def key(self):
+        return self.key_file.read_text().strip() if self.path == API else None
+
+
+def billing_config(environ=None):
+    environ = os.environ if environ is None else environ
+    base = environ.get("XDG_CONFIG_HOME") or os.path.join(environ.get("HOME") or "", ".config")
+    return pathlib.Path(base) / "fuguhiki" / "billing.toml"
+
+
+def billing(config=None):
+    """The billing path (D-143): no `billing.toml`, or one without `billing` (its seeded template as shipped, rule 32),
+    means the subscription; `billing = "api"` needs `key_file`, a non-empty file of mode 0600; anything else stops the
+    run."""
+    config = billing_config() if config is None else pathlib.Path(config)
+    if not config.exists():
+        return Billing()
+    try:
+        data = tomllib.loads(config.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise BillingError(f"{config}: {exc}") from None
+    unknown = sorted(set(data) - {"billing", "key_file"})
+    if unknown:
+        raise BillingError(f"{config}: unknown key(s) {', '.join(unknown)}")
+    path = data.get("billing", SUBSCRIPTION)
+    if path == SUBSCRIPTION and "key_file" not in data:
+        return Billing()
+    if path != API or not isinstance(data.get("key_file"), str):
+        raise BillingError(f'{config}: billing must be "{SUBSCRIPTION}", or "{API}" with key_file (D-143)')
+    key_file = pathlib.Path(data["key_file"]).expanduser()
+    try:
+        mode, size = key_file.stat().st_mode & 0o777, key_file.stat().st_size
+    except OSError as exc:
+        raise BillingError(f"{config}: key_file {key_file}: {exc}") from None
+    if mode != 0o600 or not size:
+        raise BillingError(f"{config}: key_file {key_file} must be a non-empty file of mode 600, not {mode:o}")
+    return Billing(API, key_file)
+
+
+def child_env(source=None, bill=None):
+    """HOME, PATH, LANG and nothing else (D-031); LANG falls back to C.UTF-8. On the API path, ANTHROPIC_API_KEY too
+    (D-143): in the environment, readable only by the owner, never in an argv."""
+    source = os.environ if source is None else source
+    for key in ("HOME", "PATH"):
+        if not source.get(key):
+            raise RuntimeError(f"cannot start claude without {key} in the environment")
+    env = {"HOME": source["HOME"], "PATH": source["PATH"], "LANG": source.get("LANG") or "C.UTF-8"}
+    if bill is not None and bill.path == API:
+        env["ANTHROPIC_API_KEY"] = bill.key()
+    return env
+
+
+def _safeguard_notices(events):
+    """`system`/`informational` events (D-037). Any one makes the unit INCONCLUSIVE whatever the result says."""
+    return [e.get("content", "") for e in events
+            if e.get("type") == "system" and e.get("subtype") == "informational"]
+
+
+def tool_calls(events):
+    """[tool name, its file path, pattern or path] for every tool use in the event array, in order."""
+    calls = []
+    for event in events:
+        message = event.get("message") if isinstance(event, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else []:
+            if isinstance(part, dict) and part.get("type") == "tool_use":
+                given = part.get("input") if isinstance(part.get("input"), dict) else {}
+                calls.append([part.get("name"), given.get("file_path") or given.get("path") or given.get("pattern")])
+    return calls
+
+
+def parse(stdout, model):
+    """Judge one call's stdout against the requested model (D-009, D-031, D-032, D-037).
+
+    ERROR: not JSON, not an event array, no `result` event, the result is an error, no structured output, or the
+    billed model is not exactly the one requested. INCONCLUSIVE: an otherwise-valid result that carries a
+    safeguard-stop `informational` event or a nonzero `safety_stops` count. OK only otherwise.
+    """
+    try:
+        events = json.loads(stdout)
+    except (json.JSONDecodeError, ValueError):
+        return Outcome(ERROR, reasons=["output is not JSON"])
+    if not isinstance(events, list):
+        return Outcome(ERROR, reasons=[f"output is a {type(events).__name__}, not the expected event array (D-009)"])
+
+    events = [e for e in events if isinstance(e, dict)]
+    notices = _safeguard_notices(events)
+    calls = tool_calls(events)
+    results = [e for e in events if e.get("type") == "result"]
+    if not results:
+        return Outcome(ERROR, reasons=["no result event in the output"], notices=notices, tool_calls=calls)
+    result = results[-1]
+    billed = sorted((result.get("modelUsage") or {}).keys())
+    cost = result.get("total_cost_usd")
+    tokens = usage_tokens(result)
+    # The result event also counts safeguard stops (S0, S6 both saw 0). A count above 0 means the review was cut
+    # short even if no `informational` event was emitted, so it fails safe to INCONCLUSIVE too (T-023, D-037).
+    stops = result.get("safety_stops") or 0
+    if stops:
+        notices = notices + [f"result reports safety_stops: {stops}"]
+
+    reasons = []
+    if result.get("is_error"):
+        # an API refusal's own text ("API Error: 400 ...") names its cause (S16 run 1); cut short, one line
+        said = " ".join(str(result.get("result") or "").split())[:300]
+        reasons.append(f"result is_error with subtype {result.get('subtype')!r}" + (f": {said}" if said else ""))
+    if billed != [model]:
+        reasons.append(f"billed {billed or 'nothing'}, not the requested {model!r} (D-031)")
+    answer = result.get("structured_output")
+    if answer is None:
+        reasons.append("result has no structured_output")
+    if reasons:
+        return Outcome(ERROR, reasons=reasons, billed_models=billed, cost_usd=cost, notices=notices, tokens=tokens,
+                       tool_calls=calls)
+
+    if notices:
+        # the output is kept out of every store (D-037, D-193), but how many findings it held is said (T-121)
+        found = answer.get("findings") if isinstance(answer, dict) else None
+        return Outcome(INCONCLUSIVE, reasons=["safeguard stop (D-032, D-037)"], billed_models=billed,
+                       cost_usd=cost, notices=notices, tokens=tokens, tool_calls=calls,
+                       withheld=len(found) if isinstance(found, list) else 0)
+    return Outcome(OK, answer=answer, billed_models=billed, cost_usd=cost, tokens=tokens, tool_calls=calls)
+
+
+def _write_raw(path, text):
+    """The raw output, 0600, before anything parses it (principle 5: the record is what came back)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text or "")
+
+
+def _failed(stdout, model, why):
+    """The ERROR of a call that exited nonzero or timed out, still carrying what its stdout records: tokens, tool
+    calls, notices and billed models. Without them the call's spend went unrecorded and `review.outside` never saw its
+    reads (S19 run 3, journal 0117: two calls with 38 and 18 turns recorded 0 tokens and 0 tool calls)."""
+    judged = parse(stdout or "", model)
+    said = judged.reasons if (stdout or "").strip() else []
+    return dataclasses.replace(judged, status=ERROR, answer=None, reasons=[why, *said])
+
+
+def run(prompt, model, system_prompt, schema, timeout, claude="claude", tools="", wrap=None, raw_path=None, add_dirs=()):
+    """Run one call from a fresh temp cwd and judge it. The cwd is removed afterwards (D-037).
+
+    `tools` names the read-only tools of an own-code review (D-097); `wrap` turns the command into its sandboxed form
+    (`sandbox.reviewer_argv`, D-103), which sets its own working directory and environment. `raw_path`, when given,
+    receives stdout before it is judged; `add_dirs` go to `argv`. A nonzero exit or a timeout is an ERROR; the child runs in its own session
+    so a timeout kills only the process group this call started, never anything matched by name (CLAUDE.md).
+    """
+    command = argv(model, system_prompt, schema, tools=tools, claude=claude, add_dirs=add_dirs)
+    if wrap is not None:
+        command = wrap(command)
+    # A wrapped (sandboxed) call gets its credential inside the sandbox (`sandbox.reviewer_argv`); the key stays out of
+    # bwrap's own environment.
+    env = child_env(bill=None if wrap is not None else billing())
+    cwd = tempfile.mkdtemp(prefix="fuguhiki-")
+    try:
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env, start_new_session=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            stdout, stderr = process.communicate(input=prompt, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)  # process.pid is the session/group leader (start_new_session)
+            stdout, _ = process.communicate()
+            if raw_path is not None:
+                _write_raw(raw_path, stdout)
+            return _failed(stdout, model, f"timed out after {timeout}s")
+        if raw_path is not None:
+            _write_raw(raw_path, stdout)
+        if process.returncode != 0:
+            # An API error (the monthly limit, an expired key) exits 1 with an empty stderr; its text is in the result
+            # event on stdout, so the reason names the cause (journal 0067).
+            tail = (stderr or "").strip().splitlines()[-1:] or [""]
+            return _failed(stdout, model, f"claude exited {process.returncode}: {tail[0]}")
+        return parse(stdout, model)
+    finally:
+        cleanup.remove_tree(cwd)

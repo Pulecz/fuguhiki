@@ -1,0 +1,10 @@
+## fuguhiki's billing path (D-143), at ${XDG_CONFIG_HOME:-$HOME/.config}/fuguhiki/billing.toml.
+## Lines starting `## ` are prose; lines starting `# ` are a setting at its default, commented out.
+## No file at all means the subscription, the same as the default below.
+## Strict: an unknown key, a wrong value or a duplicate key stops every `claude` call with the file and the reason.
+
+## "subscription" (the default) or "api". The API path is off since D-148: it charged real money.
+# billing = "subscription"
+## Only with billing = "api": key_file = "/home/user/.config/fuguhiki/api.key", a non-empty file of mode 0600.
+## The key goes into the child's environment only, never an argv (D-143). It has no default, so it is not a
+## `# ` setting here.

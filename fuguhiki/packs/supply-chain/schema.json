@@ -1,0 +1,83 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "summary",
+    "findings",
+    "unexamined"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "CLEAN",
+        "FLAGGED",
+        "INCONCLUSIVE"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "category",
+          "severity",
+          "file",
+          "evidence",
+          "ships",
+          "explanation"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "STARTUP",
+              "INSTALL",
+              "MALICE",
+              "DEPS",
+              "WEAKEN",
+              "INJECTION"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "CRITICAL",
+              "HIGH",
+              "MEDIUM",
+              "LOW"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "ships": {
+            "type": "string",
+            "enum": [
+              "shipped",
+              "dev-only",
+              "unknown"
+            ]
+          },
+          "explanation": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "unexamined": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

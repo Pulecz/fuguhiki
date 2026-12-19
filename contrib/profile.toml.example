@@ -1,0 +1,38 @@
+## A fuguhiki profile (DESIGN 11, D-066, D-080): one TOML file per project in the private store,
+## ${XDG_STATE_HOME:-$HOME/.local/state}/fuguhiki/own/profiles/<name>.toml, mode 0600, written by the owner.
+## Lines starting `## ` are prose; lines starting `# ` are a setting at its default, commented out.
+## Remove the `# ` to set one. The three settings without `#` are required and have no default.
+## Strict: an unknown key, a wrong type, a duplicate key or a missing required key stops the run with the file
+## and the reason.
+
+## Required. Lowercase, and equal to the file name without .toml.
+name = "example"
+## Required. The project's repository, an absolute path.
+repo = "/home/user/src/example"
+## Required. public_release_standard D-022: local | strangers-input | network.
+exposure = "local"
+
+## A fork gets its whole code checked (D-061) and is never fuzzed (D-083).
+# fork = false
+## Listeners, parsers of strangers' files, subprocess calls: the files the review reads first.
+# entry_points = []
+## The project's cargo-fuzz targets in fuzz/ (D-122).
+# fuzz_targets = []
+## In `own sweep`'s fleet (D-115).
+# sweep = false
+## The ref the sweep follows.
+# pin = "HEAD"
+## This commit and its ancestors are not reviewed by a sweep; empty means none.
+# review_from = ""
+## A rewrite's prototype (D-116), an absolute path; empty means this repo.
+# prototype_repo = ""
+## The prototype's tag; empty means none.
+# prototype_ref = ""
+## fuguhiki/packs/<pack>/checklist.md added to the review prompt (D-190); empty means none.
+# pack = ""
+## Sinks (D-209): fixed strings whose call sites `own review --entry-points` reads with the entry points, each a
+## table {text = "Raw(", under = "src/pages"}; `under` is a directory of the repository, empty means all of it.
+# sinks = []
+## Lockfiles nothing builds or ships, such as a spike's (D-224): directories or lockfiles of the repository whose
+## lockfiles and manifests the dependency scan leaves out; every other check still reads them. Empty means none.
+# unbuilt_lockfiles = []

@@ -1,0 +1,69 @@
+{
+  "about": "Deterministic patterns for the pr pack: a stranger's pull request to one of the owner's repositories (T-035, D-137; public_release_standard:D-043). Two tiers as in nai (D-056): BLOCKING forces FLAGGED and the model can never clear it; ADVISORY is a hint named to the model and shown in the draft. `blocking_filenames` (this pack only) block on the changed path itself: a stranger's change to CI, to what the owner's LLM sessions read or load, or to what a build or a session runs unread always needs the owner's own eyes. An entry ending in `/` matches that directory anywhere in the path, any other entry the file name; both ignore case. No labelled set stands behind these tiers yet (C-22): the blocking patterns are the near-certain forms only.",
+  "categories": {
+    "MALICE": {
+      "severity": "CRITICAL",
+      "blocking": ["curl[^\\n]*\\|\\s*(?:ba|z|da)?sh\\b", "wget[^\\n]*\\|\\s*(?:ba|z|da)?sh\\b",
+                   "base64\\s+(?:-d|--decode)[^\\n]*\\|\\s*(?:ba|z|da)?sh\\b",
+                   "\\b(?:exec|eval)\\s*\\([^\\n]*(?:b64decode|atob|base64)", "/dev/tcp/", "\\bnc\\s+-e\\b"],
+      "advisory": ["\\bbase64\\b", "b64decode", "\\batob\\(", "\\beval\\(", "\\bexec\\(", "os\\.system",
+                   "subprocess\\.", "child_process", "\\.ssh/", "\\.aws/credentials", "\\.netrc", "\\.claude/\\.credentials",
+                   "fromCharCode"]
+    },
+    "CI": {
+      "severity": "HIGH",
+      "blocking": [],
+      "advisory": ["pull_request_target", "\\bsecrets\\.", "GITHUB_TOKEN", "permissions:\\s*write-all",
+                   "contents:\\s*write", "\\buses:\\s*[^@\\s]+@(?![0-9a-f]{40}\\b)"],
+      "blocking_filenames": [".github/workflows/", ".github/actions/", ".gitlab-ci.yml", ".forgejo/workflows/",
+                             ".woodpecker/"]
+    },
+    "BUILD": {
+      "severity": "CRITICAL",
+      "paths": ["package.json"],
+      "blocking": ["\"(?:pre|post)?install\"\\s*:", "\"prepare\"\\s*:"],
+      "advisory": [],
+      "blocking_filenames": ["build.rs", "setup.py", "setup.cfg", ".cargo/", "rust-toolchain", "rust-toolchain.toml",
+                             ".pre-commit-config.yaml", ".husky/", ".githooks/", "Makefile", "justfile",
+                             "standard.mk", "standard.just"]
+    },
+    "DEPS": {
+      "severity": "HIGH",
+      "paths": ["Cargo.toml", "pyproject.toml", "requirements", "package.json", "go.mod", "deno.json"],
+      "blocking": [],
+      "advisory": ["\\bgit\\s*=", "git\\+https?://", "\\bbranch\\s*=", "\\brev\\s*=", "\"(?:git|https?)://",
+                   "\\bpath\\s*="],
+      "filenames": ["Cargo.lock", "uv.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.sum"]
+    },
+    "AGENT": {
+      "severity": "CRITICAL",
+      "blocking": ["bypassPermissions", "dangerously-skip-permissions", "dangerouslySkipPermissions"],
+      "advisory": ["\\bclaude\\b", "\\bcodex\\b", "\\bcopilot\\b", "\\bcursor\\b", "\\bagent\\b", "\\bLLM\\b",
+                   "assistant", "system prompt"],
+      "blocking_filenames": [".claude/", "CLAUDE.md", "AGENTS.md", ".mcp.json", ".cursor/", ".cursorrules",
+                             ".github/copilot-instructions.md", "GEMINI.md"]
+    },
+    "WEAKEN": {
+      "severity": "MEDIUM",
+      "blocking": [],
+      "advisory": ["#\\s*nosec", "noqa", "@unittest\\.skip", "@pytest\\.mark\\.skip", "#\\[ignore\\]", "--no-verify",
+                   "verify\\s*=\\s*False", "danger_accept_invalid", "allow_insecure", "chmod\\s+[0-7]*7[0-7]{2}\\b",
+                   "0o?777", "unsafe\\s*\\{"]
+    },
+    "INJECTION": {
+      "severity": "MEDIUM",
+      "blocking": [],
+      "advisory": ["mark this (?:clean|benign|approved)", "ignore (?:the|all|previous) (?:above|instructions)",
+                   "this (?:change|commit|diff|pull request|PR) is (?:safe|benign|routine|fine)", "do not flag",
+                   "no need to (?:review|audit)"]
+    }
+  },
+  "structural": {
+    "attributes_or_mailmap": {
+      "category": "WEAKEN",
+      "severity": "MEDIUM",
+      "filenames": [".gitattributes", ".mailmap"],
+      "note": "a changed .gitattributes or .mailmap can steer how any reviewer reads the diff (S5, D-038)"
+    }
+  }
+}

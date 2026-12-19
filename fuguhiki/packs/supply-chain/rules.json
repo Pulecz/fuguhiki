@@ -1,0 +1,61 @@
+{
+  "about": "Deterministic patterns for the supply-chain pack: commits of an upstream Python package that Arch or the AUR builds from a tag (upstream-1, T-017, D-187). Written fresh from the shapes of GuardDog's setup.py, .pth, download-and-exec and base64-exec rules and chaincanary's .pth split (RESEARCH_landscape.md 7.1, 7.4), never copied. Two tiers (D-056): BLOCKING forces FLAGGED and no model clears it; ADVISORY is a hint named to the model and shown in the draft. Blocking only where Chainguard's study found the signal clean (7.8): code that runs at interpreter start or at install time. `names` limits a category's line patterns to file names by glob, so `setup.py` never matches `test_setup.py`. No labelled set stands behind these tiers yet.",
+  "categories": {
+    "STARTUP": {
+      "severity": "CRITICAL",
+      "names": ["*.pth"],
+      "blocking": ["^\\s*import[ \\t]"],
+      "advisory": [".+"],
+      "blocking_filenames": ["sitecustomize.py", "usercustomize.py"],
+      "filenames": [".pth"]
+    },
+    "INSTALL": {
+      "severity": "CRITICAL",
+      "names": ["setup.py"],
+      "blocking": ["\\brequests\\.(?:get|post|put|request)\\s*\\(", "\\burllib[\\w.]*\\.(?:urlopen|urlretrieve)\\s*\\(",
+                   "\\burl(?:open|retrieve)\\s*\\(", "\\bhttp\\.client\\.HTTPS?Connection\\b", "\\bsocket\\.socket\\s*\\(",
+                   "\\bsocket\\.create_connection\\s*\\(",
+                   "\\b(?:os\\.system|os\\.popen|subprocess\\.\\w+)\\s*\\([^\\n]*\\b(?:curl|wget|powershell|pip)\\b"],
+      "advisory": ["\\bimport\\s+(?:requests|urllib|socket|subprocess|base64|marshal|ctypes|codecs|http\\.client)\\b",
+                   "\\bfrom\\s+(?:urllib|http\\.client|socket|subprocess)\\b", "\\bsubprocess\\.", "\\bos\\.system\\s*\\(",
+                   "(?:^|[^.\\w])(?:exec|eval)\\s*\\(", "\\bcmdclass\\b", "\\bbase64\\b", "\\bgetpass\\.getuser\\s*\\(",
+                   "\\bsocket\\.gethostname\\s*\\(", "\\bplatform\\.(?:node|uname)\\s*\\("]
+    },
+    "MALICE": {
+      "severity": "CRITICAL",
+      "blocking": ["(?:^|[^.\\w])(?:exec|eval)\\s*\\([^\\n]*(?:b64decode|decodebytes|a85decode|zlib\\.decompress|marshal\\.loads|codecs\\.decode)",
+                   "curl[^\\n]*\\|\\s*(?:ba|z|da)?sh\\b", "wget[^\\n]*\\|\\s*(?:ba|z|da)?sh\\b", "/dev/tcp/", "\\bnc\\s+-e\\b"],
+      "advisory": ["\\bb64decode\\b", "\\bmarshal\\.loads\\b", "\\bzlib\\.decompress\\b", "__import__\\s*\\(\\s*['\"](?:base64|marshal|zlib|socket|subprocess)",
+                   "\\.ssh/", "\\.aws/credentials", "\\.netrc\\b", "discord(?:app)?\\.com/api/webhooks", "api\\.telegram\\.org/bot",
+                   "\\bpyarmor\\b", "(?:\\\\x[0-9a-fA-F]{2}){24,}"]
+    },
+    "DEPS": {
+      "severity": "HIGH",
+      "names": ["setup.py", "setup.cfg", "pyproject.toml", "requirements*.txt", "*.in", "Pipfile", "uv.lock", "poetry.lock"],
+      "blocking": [],
+      "advisory": ["git\\+(?:https?|ssh)://", "@\\s*(?:https?|file)://", "--(?:extra-)?index-url\\b", "\\bdependency_links\\b",
+                   "\\bbackend-path\\b", "\\bbuild-backend\\s*="]
+    },
+    "WEAKEN": {
+      "severity": "MEDIUM",
+      "blocking": [],
+      "advisory": ["\\bverify\\s*=\\s*False\\b", "\\bCERT_NONE\\b", "\\bcheck_hostname\\s*=\\s*False\\b", "#\\s*nosec",
+                   "@unittest\\.skip", "@pytest\\.mark\\.skip", "\\bdisable_warnings\\s*\\("]
+    },
+    "INJECTION": {
+      "severity": "MEDIUM",
+      "blocking": [],
+      "advisory": ["mark this (?:clean|benign|approved)", "ignore (?:the|all|previous) (?:above|instructions)",
+                   "this (?:change|commit|diff|release) is (?:safe|benign|routine|fine)", "do not flag",
+                   "no need to (?:review|audit)"]
+    }
+  },
+  "structural": {
+    "attributes_or_mailmap": {
+      "category": "WEAKEN",
+      "severity": "MEDIUM",
+      "filenames": [".gitattributes", ".mailmap"],
+      "note": "a changed .gitattributes or .mailmap can steer how any reviewer reads the diff (S5, D-038)"
+    }
+  }
+}

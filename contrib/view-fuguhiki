@@ -1,0 +1,52 @@
+#!/bin/bash
+# view-fuguhiki - an AUR_PAGER for aurutils' `aur view` (T-019, D-025, D-185)
+#
+# aur view links each queued package into a temp directory, runs "$AUR_PAGER <dir>", and records the heads as
+# viewed only when the pager exits 0. This wrapper writes fuguhiki's summary of the scan (counts and aur-scan rule
+# ids, D-184) into that directory as 00-fuguhiki.txt, then runs the next pager on it and exits with that pager's
+# status: the owner's answer decides, never fuguhiki's (D-025).
+#
+# When fuguhiki itself fails (aur-scan missing, a package that is not a git repository) the wrapper exits 2 before
+# any pager: aur view records nothing and aur sync stops. Nothing is skipped quietly.
+#
+# Setup: export AUR_PAGER=<this repo>/contrib/view-fuguhiki
+# Optional: FUGUHIKI_AUR_NEXT_PAGER, the pager to run after the summary, word-split as aur view splits AUR_PAGER
+# (default: aur view's own vifm listing, the summary first); FUGUHIKI_PYTHON, the interpreter (default python).
+set -o errexit -o nounset -o noclobber
+
+argv0=view-fuguhiki
+if [[ $# -ne 1 || ! -d $1 ]]; then
+    printf >&2 '%s: usage: %s DIR (the directory aur view hands its AUR_PAGER)\n' "$argv0" "$argv0"
+    exit 2
+fi
+dir=$(realpath -- "$1")
+repo=$(realpath -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/..")
+summary=$dir/00-fuguhiki.txt
+
+# cwd is aur sync's build directory, full of package text: run from this repo, and -P keeps cwd off sys.path.
+# noclobber: an existing entry by that name (a package called 00-fuguhiki.txt) fails here, never written through.
+if ! (cd -- "$repo" && PYTHONPATH=$repo "${FUGUHIKI_PYTHON:-python}" -P -m fuguhiki aur-view "$dir" > "$summary"); then
+    printf >&2 '%s: fuguhiki aur-view failed: nothing is recorded as viewed\n' "$argv0"
+    exit 2
+fi
+
+status=0
+if [[ -n ${FUGUHIKI_AUR_NEXT_PAGER:-} ]]; then
+    # shellcheck disable=SC2086
+    command -- $FUGUHIKI_AUR_NEXT_PAGER "$dir" || status=$?
+else
+    # aur view's own listing (/usr/lib/aurutils/aur-view, "elif type -P vifm"), the summary first
+    shopt -s dotglob
+    {
+        printf '%s\0' "$summary"
+        for f in "$dir"/*; do
+            if [[ -f $f && $f != "$summary" ]]; then
+                printf '%s\0' "$f"
+            fi
+        done
+        for d in "$dir"/*/; do
+            printf '%s\0' "$d" "$d"/*
+        done
+    } | env -C "$dir" vifm -c 'set vifminfo=' -c 'view!' -c '0' - || status=$?
+fi
+exit "$status"
