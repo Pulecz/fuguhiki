@@ -566,6 +566,15 @@ class Pypi(Base):
         self.assertIn(name, " ".join(self.asked))
         self.assertNotIn("none-any", " ".join(self.asked))
 
+    def test_the_choice_is_among_the_files_the_lockfile_lists(self):   # D-237
+        """uv installs only those: a clean wheel for this machine that is not listed says nothing of the pure one."""
+        clean = f"evil-1.0-cp3{sys.version_info.minor}-cp3{sys.version_info.minor}-manylinux_2_17_x86_64.whl"
+        wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
+        _, fetched, why = self.fetch(wheel, sdist, extra=[clean], pinned=[wheel])
+        self.assertEqual((why, fetched.others), ("read", 2))
+        self.assertEqual([u.rsplit("/", 1)[-1] for u in self.asked if "packages" in u], ["evil-1.0-py3-none-any.whl"])
+        self.assertRegex(self.fetch(wheel, sdist, pinned=[b"unknown"])[2], "pins a file the registry does not hold")
+
     def test_two_files_an_install_may_take_are_not_guessed_at(self):   # D-236
         wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
         why = "two files of this version fit this machine equally well"
@@ -667,6 +676,72 @@ class Hostile(Base):
             with self.subTest(between=between[:1]), self.assertRaisesRegex(reader.ReaderError, "after the end"):
                 reader.unpack(gzip.compress(tar[:end] + between + late), "package.tgz", self.tmp / "b", npm=True)
         self.assertEqual(reader.unpack(gzip.compress(tar + bytes(9000)), "p.tgz", self.tmp / "c", npm=True)[1], [])
+
+    def test_a_tar_that_npm_reads_in_another_way(self):   # D-237
+        """Each case was run through npm's own tar code: it installs other files than Python's tarfile shows."""
+        def packed(name="package/index.js", data=b"good", fmt=tarfile.USTAR_FORMAT, change=None, **fields):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w", format=fmt) as t:
+                info = tarfile.TarInfo(name)
+                for key, value in fields.items():
+                    setattr(info, key, value)
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+            tar = bytearray(buf.getvalue())
+            for at, text in (change or {}).items():
+                tar[at:at + len(text)] = text
+            if change and 148 not in change:
+                tar[148:156] = b" " * 8
+                tar[148:156] = b"%06o\0 " % sum(tar[:512])
+            return bytes(tar)
+
+        def read(tar):
+            work = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+            return [p for p, _ in reader.unpack(tar, "package.tgz", work, npm=True)[0]]
+        pax, longer = tarfile.PAX_FORMAT, "package/" + "long/" * 24 + "x.js"
+        for good in (packed(), packed(longer), packed(longer, fmt=pax), packed(longer, fmt=tarfile.GNU_FORMAT),
+                     packed(pax_headers={"mtime": "1.5", "SCHILY.dev": "3"}, fmt=pax), packed(change={257: bytes(8)}),
+                     packed(change={476: b"00000001000\x0000000001000\0"})):   # times behind the prefix (@types/node)
+            self.assertEqual(len(read(good)), 1)
+        long_link = bytearray(packed(longer, fmt=tarfile.GNU_FORMAT))
+        long_link[157:158], long_link[148:156] = b"x", b" " * 8
+        long_link[148:156] = b"%06o\0 " % sum(long_link[:512])
+        accent = packed(name="package/\u00e9.js")[:512]
+        signed = sum(b - 256 if b > 127 else b for b in accent[:148] + b" " * 8 + accent[156:])
+        hidden = packed(name="package/evil.js", data=b"")[:512]
+        for name, tar in {
+            "a sparse file's name": packed(pax_headers={"GNU.sparse.name": "package/docs/notes.txt"}, fmt=pax),
+            "a long name npm throws away": bytes(long_link),
+            "a header without a name": packed(change={0: bytes(100)}, pax_headers={"comment": "x"}),
+            "text behind the end of a prefix": packed(change={345: b"\0x\ny"}),
+            "a long prefix that is not there": packed(change={475: b"0"}),
+            "a record inside a record": packed(pax_headers={"comment": "x\n25 path=package/other.js"}, fmt=pax),
+            "a name's end in a record": packed(pax_headers={"path": "package/a.js\0x"}, fmt=pax),
+            "a file with a link's name": packed(change={157: b"x"}),
+            "text behind the end of a name": packed(change={30: b"\0x\ny"}),
+            "a prefix npm does not read": packed(fmt=tarfile.GNU_FORMAT, change={345: b"package/deep"}),
+            "a device with bytes, themselves a member": packed(data=hidden, change={156: b"3"}),
+            "a sparse file that takes the next header for its own": packed(data=b"", change={156: b"S", 482: b"0"})[:512]
+            + packed(data=b"", change={0: b"\x80/evil.js".ljust(16, b"\0"), 257: bytes(8)}),
+            "a size only Python reads": packed(change={124: b"0000000_004"}),
+            "a file that ends in a slash": packed(name="package/index.js", change={16: b"/"}),
+            "a checksum of signed bytes": packed(name="package/\u00e9.js", change={148: b"%06o\0 " % signed}),
+        }.items():
+            with self.subTest(name=name), self.assertRaises(reader.ReaderError):
+                read(tar)
+
+    def test_a_bundled_package_runs_its_hooks_too(self):   # D-237
+        files = {"package.json": "{}", "node_modules/@s/b/package.json": '{"scripts": {"postinstall": "node setup"}}',
+                 "node_modules/@s/b/setup.js": "x", "node_modules/@s/b/binding.gyp": "x", "setup.js": "x",
+                 "test/node_modules/c/package.json": "{ a fixture"}
+        written, _ = reader.unpack(tar_bytes([(f"package/{n}", "file", t) for n, t in files.items()]), "package.tgz",
+                                   self.tmp, npm=True)
+        stages = {p: s for s, p, _ in reader.run_order(fast.NPM, self.tmp, written)}
+        self.assertEqual({p for p, s in stages.items() if s == "install"}, set(files) - {
+            "setup.js", "test/node_modules/c/package.json"})
+        data = npm_package([("package/node_modules/b/package.json", "file", "{")])
+        with fake_registry(data, []):
+            self.assertRegex(reader.fetch(reader.Package(fast.NPM, "evil-pad", "1.0.0", "x"), self.tmp)[1], "cannot be read")
 
     def test_a_manifest_that_does_not_parse_is_not_an_empty_one(self):   # D-236
         def fetch(manifest):

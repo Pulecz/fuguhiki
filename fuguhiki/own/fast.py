@@ -414,7 +414,7 @@ def _is_pypi_file(file, name, version):
 WEB = re.compile(r"\s*https?:", re.I)
 # a file on PyPI and nothing after its name: behind a `?` or a `#` another name would be the one that is checked (D-236)
 PYPI_FILE = re.compile(re.escape(PYPI_FILES) + r"(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)+((?:[A-Za-z0-9._+!-]|%2[Bb1])+)")
-NPM_FOLDER = re.compile(r"file:(?!.*\.(?:tgz|tar\.gz|tar)$)", re.I)   # npm takes any other `file:` for a folder
+NPM_FOLDER = re.compile(r"file:(?!.*\.(?:tgz|tar\.gz|tar)\Z)", re.I | re.S)   # npm takes any other `file:` for a folder
 
 
 def file_urls(registry, text):

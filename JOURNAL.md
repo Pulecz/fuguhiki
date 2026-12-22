@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0005 | 2026-12-22 | Plain headers only | this commit | D-237 |
 | 0004 | 2026-12-22 | Refused, not guessed | this commit | D-236 |
 | 0003 | 2026-12-22 | The fixes reviewed, and what that found | this commit | D-235 |
 | 0002 | 2026-12-22 | What the release review found, fixed | this commit | D-229 to D-234 |

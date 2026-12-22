@@ -425,9 +425,9 @@ class Pass(unittest.TestCase):
     def test_an_archive_of_this_disk_is_a_source_a_folder_is_not(self):   # D-236
         text = json.dumps({"lockfileVersion": 1, "dependencies": {
             "ws": {"version": "file:packages/ws"}, "a": {"version": "file:vendor/a.tgz"},
-            "b": {"version": "file:vendor/B.TAR.GZ"},
+            "b": {"version": "file:vendor/B.TAR.GZ"}, "d": {"version": "file:vendor/a\nb.tgz"},
             "c": {"version": "file:packages/c", "resolved": "https://evil.example/c.tgz"}}})
-        self.assertEqual(fast.packages(fast.NPM, text), ({}, {"a", "b", "c"}))
+        self.assertEqual(fast.packages(fast.NPM, text), ({}, {"a", "b", "c", "d"}))
 
     def test_the_name_of_a_pypi_file_is_the_one_that_is_fetched(self):   # D-236
         def hits(url):

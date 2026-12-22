@@ -256,7 +256,9 @@ def metadata(pkg):
                           "uploaded": str(times.get(pkg.version, "")), "first release": str(times.get("created", ""))}}
     quoted = urllib.parse.quote(pkg.name, safe="")
     body = _json(f"https://pypi.org/pypi/{quoted}/{urllib.parse.quote(pkg.version, safe='')}/json")
-    urls = [u for u in (body or {}).get("urls") or [] if isinstance(u, dict) and (u.get("digests") or {}).get("sha256")]
+    listed = [u for u in (body or {}).get("urls") or [] if isinstance(u, dict) and (u.get("digests") or {}).get("sha256")]
+    # uv installs only a file that the lockfile lists, so the choice is among those (D-237)
+    urls = [u for u in listed if f"sha256:{u['digests']['sha256']}" in pkg.pins] or listed
     sdists = [u for u in urls if u.get("packagetype") == "sdist"]
     wheels = sorted((u for u in urls if str(u.get("filename", "")).endswith(".whl")),
                     key=lambda u: (wheel_rank(str(u["filename"])) or (99,), str(u["filename"])))
@@ -270,7 +272,7 @@ def metadata(pkg):
     return {"archives": [{"url": u["url"], "filename": str(u["filename"]), "sha256": u["digests"]["sha256"],
                           "part": part if len(picked) > 1 else ""} for part, u in picked],
             "tied": len(best) == 2 and best[0] == best[1] or not best and len(sdists) > 1,
-            "others": len(urls) - len(picked), "known": {f"sha256:{u['digests']['sha256']}" for u in urls},
+            "others": len(listed) - len(picked), "known": {f"sha256:{u['digests']['sha256']}" for u in listed},
             "facts": {"description": str(info.get("summary") or ""), "homepage": str(info.get("home_page") or ""),
                       "repository": json.dumps(info.get("project_urls") or {}, sort_keys=True),
                       "uploaded": str(picked[0][1].get("upload_time_iso_8601") or ""),
@@ -371,6 +373,8 @@ def _members(data, filename, npm=False):
         yield "(the rest of the archive)", "over the cap", 0, None
     elif tar.count(0, t.offset) != len(tar) - t.offset:
         raise ReaderError(f"{filename}: more data after the end of the archive (D-236)")
+    if not _one_reading(tar, t, members):
+        raise ReaderError(f"{filename}: another program may read this tar in another way (D-237)")
     named = {posixpath.normpath(info.name): info for info in members}
     for info in members:
         if info.isdir():
@@ -381,6 +385,53 @@ def _members(data, filename, npm=False):
             yield info.name, "file", target.size, (lambda i=target: t.extractfile(i))
         else:
             yield info.name, LINK if npm else NO_FILE, 0, None   # npm drops a link; pip unpacks it
+
+
+OCTAL = re.compile(rb" *[0-7]+[ \0]*")
+PREFIX = re.compile(rb"[^\0]*[\0 0-7]*")   # the first part of a name; some programs write two times behind it
+PAX_KEYS = {"path", "linkpath", "size", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "comment"}
+
+
+def _one_reading(tar, t, members):
+    """Whether npm, uv and pip see the members that Python's tarfile sees (D-237). A tar has several places for a name
+    and for a size, and the programs differ in which one wins; one that takes a file for an empty entry reads the
+    file's bytes as the next headers. So each header must be plain: one place for each fact, a right checksum, nothing
+    behind the end of a text, no link name on a file and no bytes on anything else. Checked against npm's own tar code
+    on damaged archives (journal 0186)."""
+    if set(t.pax_headers) - {"comment"}:
+        return False
+    for info in members:
+        at, before = info.offset, b""
+        while True:   # the headers that only describe the next one, then the member's own
+            head = tar[at:at + 512]
+            kind, size, total = head[156:157], head[124:136], head[148:156]
+            if len(head) < 512 or not OCTAL.fullmatch(size) or not OCTAL.fullmatch(total) \
+                    or sum(head) - sum(total) + 8 * 32 != int(total.strip(b" \0"), 8) \
+                    or any(b"\0" in head[a:b].rstrip(b"\0") for a, b in ((0, 100), (157, 257))) \
+                    or not head[0] or not PREFIX.fullmatch(head[345:500]) \
+                    or head[475] and b"\0" in head[345:475]:   # that byte tells npm of a prefix over 130 long
+                return False
+            size = int(size.strip(b" \0"), 8)
+            if kind not in (b"x", b"g", b"L", b"K"):
+                break
+            if size > 1 << 20 or head[157] or kind in (b"L", b"K") \
+                    and b"\0" in tar[at + 512:at + 512 + size].rstrip(b"\0"):
+                return False
+            before += kind
+            at += 512 + -(-size // 512) * 512
+        pax = info.pax_headers
+        file, link = kind in (b"0", b"\0") and not info.isdir(), kind in (b"1", b"2")
+        renamed = b"L" in before or "path" in pax
+        if before not in (b"", b"x", b"g", b"gx", b"L", b"K", b"LK", b"KL") or kind not in (
+                b"0", b"\0", b"1", b"2", b"3", b"4", b"5", b"6") \
+                or not link and (head[157] or b"K" in before or "linkpath" in pax) \
+                or not file and (size or info.size) or file and info.name.endswith("/") \
+                or head[345] and (renamed or head[257:265] != b"ustar\x0000") \
+                or any(key not in PAX_KEYS and not key.startswith(("SCHILY.", "LIBARCHIVE.")) or "\n" in value
+                       or "\0" in value for key, value in pax.items()) \
+                or any("\ud800" <= c <= "\udfff" for c in info.name):
+            return False
+    return True
 
 
 def _linked(named, info):
@@ -527,7 +578,7 @@ def _fetch_into(tree, meta, pinned):
             return None, f"cannot be unpacked: {exc}"
         if "integrity" in archive:
             try:
-                _manifest(tree / part)
+                run_order(fast.NPM, tree / part, files)   # each manifest npm reads must be readable here
             except ReaderError as exc:
                 return None, str(exc)
         size += len(data)
@@ -547,7 +598,7 @@ def _fetch_into(tree, meta, pinned):
 # --- the call -------------------------------------------------------------------------------------------------------
 
 HOOKS_MAX = 10_000
-BUNDLED = re.compile(r"(?:^|/)node_modules/(?:@[^/]+/)?[^/]+/package\.json")   # npm runs a bundled package's hooks too
+BUNDLED = re.compile(r"(?:node_modules/(?:@[^/]+/)?[^/]+/)+package\.json")   # npm runs a bundled package's hooks too
 NODE_TRIES = ("", ".js", ".json", ".node", ".cjs", ".mjs", "/package.json", "/index.js", "/index.json", "/index.node")
 
 
@@ -592,12 +643,14 @@ def run_order(registry, tree, written, parts=()):
     stage = {}
     if registry == fast.NPM and "package.json" in sizes:
         pkg, hooks = _manifest(tree)
-        stage = {path: "install" for path in sizes if path == "package.json" or BUNDLED.search(path)}
-        if "binding.gyp" in sizes:   # with it npm runs `node-gyp rebuild` though no script says so
-            stage["binding.gyp"] = "install"
-        words = re.findall(r"[^\s\"'`;&|()<>=]+", hooks)
-        for path in [p for p in sizes if p in hooks] + [p for word in words for p in _node_files(word, sizes)]:
-            stage.setdefault(path, "install")
+        stage = {path: "install" for path in sizes if path in hooks}
+        for manifest in [path for path in sizes if path == "package.json" or BUNDLED.fullmatch(path)]:
+            base = manifest.removesuffix("package.json")
+            stage[manifest] = "install"
+            if base + "binding.gyp" in sizes:   # with it npm runs `node-gyp rebuild` though no script says so
+                stage[base + "binding.gyp"] = "install"
+            for word in re.findall(r"[^\s\"'`;&|()<>=]+", _manifest(tree, manifest)[1]):
+                stage.update(dict.fromkeys(_node_files(base + word, sizes), "install"))
         entries = [pkg.get("main") or "index.js"]
         if not _node_files(entries[0], sizes):
             entries.append("index.js")   # node's own fallback
