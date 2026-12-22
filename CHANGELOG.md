@@ -7,6 +7,20 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
 ## 0.5.14 - 2026-12-22
 - The release gate counts reviews on claude-opus-5-6 only; before, on claude-fable-5-1 only. The README lists which
   models were measured and which were not (T-095, D-228).
+- The release review of fuguhiki itself, on claude-opus-5-6, found weaknesses in most modules; each is fixed with a
+  test (T-141 to T-146, D-229 to D-234, journal 0183). What a user notices:
+  - `fuguhiki pr` stops before the first call when the pull request needs more than `--max-calls` (200), and git's
+    own messages go to a 0600 file in the state directory.
+  - `own floor` ignores the scanned project's osv-scanner, zizmor and shellcheck configuration and inline ignores, and
+    lists files it could not read; the gate asks for them.
+  - `own review` reviews code under `docs/` and `bench/results/`, and reopens a fixed finding that is reported again.
+  - `own fast` blocks a package whose file comes from anywhere but its registry. The key that accepts a known
+    malicious entry changed: `npm:NAME:MAL-...`, not `npm:NAME`.
+  - `own review --packages` reads a PyPI package's wheel and its sdist, and reads a package again after an answer that
+    was not a full reading.
+  - `own fuzz` follows no link that the fuzzed code left behind, and fetches crates without the tree's cargo
+    configuration.
+  - `aur-view` reports a PKGBUILD that is a symlink.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
   asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's

@@ -24,6 +24,8 @@ SEVERITIES = ("critical", "high", "medium", "low", "info")   # aur-scanner-core 
 CHANGE_KEYS = ("pkgbuild_changed", "scripts_changed", "scripts_added", "origins_added", "origins_removed",
                "functions_added")
 _BLOB, _LINK, _COMMIT = "100", "120000", "160000"
+BLOB_MAX, TREE_MAX, ENTRIES_MAX = 8 << 20, 64 << 20, 5000   # a package repo is a few text files (D-234)
+SYMLINK = "a symlink, written as its target's name"
 
 
 class PkgTreeError(RuntimeError):
@@ -35,8 +37,11 @@ class ScannerMissing(PkgTreeError):
 
 
 def _git_bytes(repo, *args):
-    result = subprocess.run(["git", "-C", str(repo), *args], env=gitrange.git_env(), capture_output=True,
-                            stdin=subprocess.DEVNULL)
+    try:
+        result = subprocess.run(["git", "-C", str(repo), *args], env=gitrange.git_env(), capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise PkgTreeError(f"git {args[0]} timed out after {TIMEOUT}s") from exc
     if result.returncode != 0:
         tail = result.stderr.decode(errors="backslashreplace").strip().splitlines()[-1:] or [""]
         raise PkgTreeError(f"git {args[0]} exited {result.returncode}: {tail[0][:300]}")
@@ -53,18 +58,20 @@ def safe_path(name):
 
 def write_tree(repo, rev, dest):
     """Write `rev`'s tree under `dest` (created, must not exist); `rev` None writes nothing (a package never viewed).
-    Returns (written, skipped): the paths written, and the entries not written with the reason."""
+    Returns (written, skipped): the paths written, and the entries whose content is not there with the reason: not
+    written, over BLOB_MAX, TREE_MAX or ENTRIES_MAX, or a symlink, which is in both lists (SYMLINK): makepkg follows a
+    link that the scanner sees as one line of text (D-234)."""
     dest = pathlib.Path(dest)
     dest.mkdir(parents=True, mode=0o700)
     if rev is None:
         return [], []
-    listing = _git_bytes(repo, "ls-tree", "-r", "-z", "--full-tree", "--end-of-options", rev)
-    written, skipped = [], []
+    listing = _git_bytes(repo, "ls-tree", "-r", "-l", "-z", "--full-tree", "--end-of-options", rev)
+    written, skipped, total = [], [], 0
     for entry in listing.split(b"\0"):
         if not entry:
             continue
         meta, _, raw_name = entry.partition(b"\t")
-        mode, _kind, sha = meta.decode().split(" ")
+        mode, _kind, sha, size = meta.decode().split()
         name = raw_name.decode(errors="backslashreplace")
         parts = safe_path(name)
         if parts is None:
@@ -76,6 +83,12 @@ def write_tree(repo, rev, dest):
         if not (mode.startswith(_BLOB) or mode == _LINK):
             skipped.append((name, f"mode {mode}"))
             continue
+        if int(size) > BLOB_MAX or total + int(size) > TREE_MAX or len(written) >= ENTRIES_MAX:
+            skipped.append((name, "over the size limit"))
+            continue
+        total += int(size)
+        if mode == _LINK:
+            skipped.append((name, SYMLINK))
         target = dest.joinpath(*parts)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         data = _git_bytes(repo, "cat-file", "blob", sha)

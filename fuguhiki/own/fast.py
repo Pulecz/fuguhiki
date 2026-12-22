@@ -93,8 +93,9 @@ class FastError(RuntimeError):
 
 @dataclasses.dataclass
 class Hit:
-    check: str          # secrets | shell | package
-    key: str            # what an acceptance names: FILE:RULE for a secret, REGISTRY:NAME for a package
+    check: str          # secrets | shell | package | malicious
+    key: str            # what an acceptance names: FILE:RULE for a secret, REGISTRY:NAME for a package, and for a known
+                        # malicious one also the list's entry (D-232): accepting a young name says nothing about malware
     text: str           # one line for the terminal; never a secret's value
     blocks: bool = True
     accepted: str = ""  # the acceptance's reason, when the owner accepted it
@@ -135,6 +136,7 @@ def _git(top, env, *args, check=True):
 
 
 LINK_MODE = b"120000"
+MODULE_MODE = b"160000"   # a submodule: a commit of another repo, no content here
 
 
 def staged(top, env):
@@ -155,7 +157,7 @@ def staged(top, env):
         modes = header.lstrip(b":").split(b" ")
         if len(modes) < 2 or not header.startswith(b":"):
             raise FastError(f"git diff --raw printed an unexpected entry: {header[:60]!r}")
-        if modes[1] != LINK_MODE:
+        if modes[1] not in (LINK_MODE, MODULE_MODE):
             paths.append(path.decode("utf-8", "surrogateescape"))
     return base, paths
 
@@ -163,6 +165,16 @@ def staged(top, env):
 def _blob(top, env, spec):
     result = _git(top, env, "cat-file", "blob", spec, check=False)
     return result.stdout if result.returncode == 0 else None
+
+
+def _staged_blob(top, env, rel):
+    """The staged content of `rel`, a path the index lists: one that cannot be read stops the pass, never counts as
+    empty. The stage is always named: git reads `:1:x/Cargo.lock` as stage 1 of `x/Cargo.lock`, not as the file in a
+    directory called `1:x` (D-232). A submodule has no blob here."""
+    found = _blob(top, env, f":0:{rel}")
+    if found is None:
+        raise FastError(f"git cannot read the staged {rel}")
+    return found
 
 
 ERROR_KINDS = (("cap", ("registry lookups needed",)), ("registry", ("HTTP ", "no answer")),
@@ -223,7 +235,7 @@ def _fingerprint(top, env, leak, blobs):
     file and rule is a new hit (D-165). "" when the lines cannot be read, which no acceptance matches."""
     path = leak.get("File", "")
     if path not in blobs:
-        blobs[path] = (_blob(top, env, ":" + path) or b"").splitlines()
+        blobs[path] = (_blob(top, env, ":0:" + path) or b"").splitlines()
     start = int(leak.get("StartLine") or 0)
     end = max(int(leak.get("EndLine") or start), start)
     text = b"\n".join(blobs[path][max(start - 1, 0):end]) if start > 0 else b""
@@ -247,11 +259,9 @@ def shell(top, env, paths, scratch):
     tree = scratch / "index"
     scripts = []
     for rel in paths:
-        if not floor.safe_path(rel):
-            continue
-        data = _blob(top, env, f":{rel}")
-        if data is None:
-            continue
+        if not floor.safe_path(rel):   # git itself keeps such a name out of the index
+            raise FastError(f"the staged path {rel} would be written outside the scratch directory")
+        data = _staged_blob(top, env, rel)
         target = tree / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
@@ -262,7 +272,7 @@ def shell(top, env, paths, scratch):
     if not shutil.which("shellcheck", path=str(floor.BIN)):
         raise FastError("shellcheck is not installed (/usr/bin/shellcheck; on Arch the shellcheck package, or the "
                         "AUR's shellcheck-bin without the haskell libraries, D-215) and a script is staged")
-    result = subprocess.run([str(floor.BIN / "shellcheck"), "-f", "json", "--", *scripts], cwd=tree,
+    result = subprocess.run([str(floor.BIN / "shellcheck"), "--norc", "-f", "json", "--", *scripts], cwd=tree,
                             env={"HOME": str(scratch), "PATH": "/usr/bin", "LANG": "C.UTF-8"}, capture_output=True,
                             text=True, stdin=subprocess.DEVNULL, timeout=120, check=False)
     try:
@@ -297,42 +307,118 @@ def fetch(url):
         raise FastError(f"{url}: no answer ({exc})") from None
 
 
-def _npm_sources(text):
-    """packages() for a package-lock.json: an entry `resolved` from the npm registry (or with no `resolved`, npm's
-    default) counts as npm's; a git, file or other URL as elsewhere; a link (a workspace member) as neither."""
+def _npm_entries(text, each):
+    """Calls each(name, entry) for every installed package of a package-lock.json: lockfileVersion 2 and 3 `packages`,
+    1 `dependencies`, nested ones too. A link (a workspace member) is left out."""
     try:
         data = json.loads(text) if text.strip() else {}
+        if not isinstance(data, dict):
+            return
+        listed = data.get("packages")
+        for path, pkg in listed.items() if isinstance(listed, dict) else ():
+            if path and isinstance(pkg, dict) and not pkg.get("link"):
+                name = pkg.get("name")
+                each(name if isinstance(name, str) else path.rsplit("node_modules/", 1)[-1], pkg)
+
+        def walk(deps):
+            for name, pkg in deps.items() if isinstance(deps, dict) else ():
+                if isinstance(pkg, dict):
+                    version = pkg.get("version")   # `npm:real@1.0` under an alias
+                    alias = re.fullmatch(r"npm:(.+)@([^@]+)", version) if isinstance(version, str) else None
+                    each(*((alias[1], dict(pkg, version=alias[2])) if alias else (name, pkg)))
+                    walk(pkg.get("dependencies"))
+        if not listed:
+            walk(data.get("dependencies"))
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise FastError(f"cannot read a staged package-lock.json: {exc}") from None
+
+
+def _npm_sources(text):
+    """packages() for a package-lock.json: an entry `resolved` from the npm registry (or with no `resolved`, npm's
+    default) counts as npm's; a git, file or other URL, or an entry with no version, as elsewhere."""
     found, elsewhere = {}, set()
 
     def add(name, pkg):
-        if not isinstance(pkg, dict) or pkg.get("link") or not isinstance(pkg.get("version"), str):
-            return
-        resolved = pkg.get("resolved")
-        if resolved is None or (isinstance(resolved, str) and resolved.startswith(NPM_REGISTRY)):
-            found.setdefault(name, set()).add(pkg["version"])
-        else:
+        resolved, version = pkg.get("resolved"), pkg.get("version")
+        if isinstance(version, str) and (resolved is None or isinstance(resolved, str)
+                                         and resolved.startswith(NPM_REGISTRY)):
+            found.setdefault(name, set()).add(version)
+        elif resolved is not None or isinstance(version, str):
             elsewhere.add(name)
-    if not isinstance(data, dict):
-        return found, elsewhere
-    for path, pkg in (data.get("packages") or {}).items():
-        if path and isinstance(pkg, dict):
-            add(pkg.get("name") or path.rsplit("node_modules/", 1)[-1], pkg)
-
-    def walk(deps):
-        for name, pkg in (deps or {}).items():
-            add(name, pkg)
-            if isinstance(pkg, dict):
-                walk(pkg.get("dependencies"))
-    if not data.get("packages"):
-        walk(data.get("dependencies"))
+    _npm_entries(text, add)
     return found, elsewhere
+
+
+PYPI_FILES = "https://files.pythonhosted.org/packages/"
+
+
+def _npm_tarball(name, version):
+    return f"{NPM_REGISTRY}{name}/-/{name.rsplit('/', 1)[-1]}-{version}.tgz"
+
+
+def file_urls(registry, text):
+    """{(name, version, URL)} of each npm or PyPI package whose file the lockfile fetches from somewhere other than that
+    package's own place on its registry (D-232). npm and uv install what the URL gives: `lodash` `resolved` to another
+    package's tarball installs the other one, under a name every check here has vetted. npm's tarball URL is fixed by
+    name and version; PyPI's holds a hash, so there the host and the file's name decide. Of the 20,773 npm and 19,652
+    PyPI files in the owner's lockfiles on 2026-12-22, all follow it."""
+    found = set()
+    if registry == NPM:
+        def check(name, pkg):
+            url = pkg.get("resolved")
+            if isinstance(url, str) and url.startswith(NPM_REGISTRY) and \
+                    urllib.parse.unquote(url) != _npm_tarball(name, pkg.get("version")):
+                found.add((name, str(pkg.get("version")), url))
+        _npm_entries(text, check)
+    elif registry == PYPI:
+        for pkg in _toml_packages(text):
+            if not isinstance(pkg.get("source"), dict) or pkg["source"].get("registry") != PYPI_SOURCE:
+                continue
+            name, version = str(pkg.get("name")), str(pkg.get("version"))
+            wheels = pkg.get("wheels") if isinstance(pkg.get("wheels"), list) else []
+            for file in [pkg.get("sdist"), *wheels]:
+                url = file.get("url") if isinstance(file, dict) else None
+                if file is None:
+                    continue
+                last = _normal(PYPI, urllib.parse.unquote(str(url).rsplit("/", 1)[-1]).replace("+", "-"))
+                if not str(url).startswith(PYPI_FILES) or \
+                        not last.startswith(f"{_normal(PYPI, name)}-{_normal(PYPI, version.replace('+', '-'))}-"):
+                    found.add((name, version, str(url)))
+    return found
+
+
+def locked_files(registry, text):
+    """{(name, version): [(URL, hash)]} a lockfile pins for each npm or PyPI package: npm's `integrity`, uv's
+    `sha256:...` of each file."""
+    found = {}
+    if registry == NPM:
+        def add(name, pkg):
+            if isinstance(pkg.get("integrity"), str):
+                found.setdefault((name, str(pkg.get("version"))), []).append((str(pkg.get("resolved") or ""), pkg["integrity"]))
+        _npm_entries(text, add)
+    elif registry == PYPI:
+        for pkg in _toml_packages(text):
+            wheels = pkg.get("wheels") if isinstance(pkg.get("wheels"), list) else []
+            files = [f for f in [pkg.get("sdist"), *wheels] if isinstance(f, dict) and isinstance(f.get("hash"), str)]
+            if files:
+                found[str(pkg.get("name")), str(pkg.get("version"))] = [(str(f.get("url")), f["hash"]) for f in files]
+    return found
+
+
+def _toml_packages(text):
+    try:
+        data = tomllib.loads(text) if text else {}
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:
+        raise FastError(f"cannot read a staged lockfile: {exc}") from None
+    listed = data.get("package", [])
+    return [pkg for pkg in listed if isinstance(pkg, dict)] if isinstance(listed, list) else []
 
 
 def go_sum(text):
     """{(module path, version): hash} of a go.sum's lines that hash a module's zip; a line whose version ends in
-    `/go.mod` hashes only the module's go.mod, which holds no code (go.dev/ref/mod), and is left out (D-168)."""
+    `/go.mod` hashes only the module's go.mod, which holds no code (go.dev/ref/mod), and is left out (D-168). Two hashes
+    of one version read as none: the go command stops at the first that differs, and here either could be the one that
+    is checked (D-232)."""
     found = {}
     for number, line in enumerate(text.splitlines(), 1):
         fields = line.split()
@@ -342,7 +428,7 @@ def go_sum(text):
             raise FastError(f"cannot read a staged go.sum: line {number} is not `path version hash`")
         path, version, digest = fields
         if not version.endswith("/go.mod"):
-            found[path, version] = digest
+            found[path, version] = digest if found.get((path, version), digest) == digest else ""
     return found
 
 
@@ -356,13 +442,9 @@ def packages(registry, text):
         for path, version in go_sum(text):
             found.setdefault(path, set()).add(version)
         return found, set()
-    try:
-        data = tomllib.loads(text) if text else {}
-    except (tomllib.TOMLDecodeError, RecursionError) as exc:
-        raise FastError(f"cannot read a staged lockfile: {exc}") from None
     found, elsewhere = {}, set()
-    for pkg in data.get("package", []):
-        if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
+    for pkg in _toml_packages(text):
+        if not isinstance(pkg.get("name"), str):
             continue
         name, source = pkg["name"], pkg.get("source")
         if registry == CRATES:
@@ -722,9 +804,9 @@ def manifest_added(top, env, base, rel):
             if base == "HEAD" else {}
     except FastError:   # HEAD's file unreadable: every staged name counts as added, which looks up more, not less
         old = {}
-    new, elsewhere = manifest_names((_blob(top, env, f":{rel}") or b"").decode("utf-8", "replace"))
+    new, elsewhere = manifest_names(_staged_blob(top, env, rel).decode("utf-8", "replace"))
     folder = pathlib.PurePosixPath(rel).parent
-    lock = next((b for b in (_blob(top, env, f":{d / 'uv.lock'}".replace(":./", ":"))
+    lock = next((b for b in (_blob(top, env, f":0:{d / 'uv.lock'}")
                              for d in (folder, *folder.parents)) if b is not None), b"")   # a workspace's is at its root
     locked = {_normal(PYPI, n) for n in packages(PYPI, lock.decode("utf-8", "replace"))[0]}
     added = {k: v for k, v in new.items() if k not in old and k not in locked}
@@ -748,15 +830,15 @@ def changes(top, env, base, paths):
             continue
         registry = VETTED[name]
         old_blob = _blob(top, env, f"{base}:{rel}") if base == "HEAD" else None
-        new_blob = _blob(top, env, f":{rel}")
+        new_blob = _staged_blob(top, env, rel)
         if registry == GO:
             found, more = go_changes(rel, (old_blob or b"").decode("utf-8", "replace"),
-                                     (new_blob or b"").decode("utf-8", "replace"))
+                                     new_blob.decode("utf-8", "replace"))
             work.extend(found)
             notes.extend(more)
             continue
         old, _ = packages(registry, (old_blob or b"").decode("utf-8", "replace"))
-        new, elsewhere = packages(registry, (new_blob or b"").decode("utf-8", "replace"))
+        new, elsewhere = packages(registry, new_blob.decode("utf-8", "replace"))
         for other in sorted(elsewhere):
             notes.append(f"not vetted: {rel} {other} (not from {registry})")
         for pkg in sorted(new):
@@ -805,6 +887,8 @@ def vet_go(item, now, reg):
         if found is None:
             hits.append(Hit("package", key, f"package: Go's checksum database has no {path} {version} (a made-up "
                                             "or removed module, or a version never published)"))
+        elif not staged[version]:
+            hits.append(Hit("package", key, f"package: go.sum holds two different hashes of {path} {version}"))
         elif found["zip"] != staged[version]:
             hits.append(Hit("package", key, f"package: go.sum's hash of {path} {version} is not Go's checksum "
                                             "database's (an edited go.sum, or a module changed under its version)"))
@@ -826,13 +910,30 @@ def vet_go(item, now, reg):
                                        f"{MIN_AGE_DAYS} days ago (record {record}; {day} began at record {mark}; D-168)")]
 
 
+def _moved_files(top, env, base, paths):
+    """A hit for each package a staged lockfile fetches from another place than its own on the registry (D-232); one
+    HEAD's lockfile already held is not this commit's."""
+    hits = []
+    for rel in paths:
+        registry = VETTED.get(pathlib.PurePosixPath(rel).name)
+        if registry not in (NPM, PYPI):
+            continue
+        old = file_urls(registry, (_blob(top, env, f"{base}:{rel}") or b"").decode("utf-8", "replace")) \
+            if base == "HEAD" else set()
+        new = file_urls(registry, _staged_blob(top, env, rel).decode("utf-8", "replace"))
+        hits += [Hit("package", f"{registry}:{name}", f"package: {rel} fetches {name} {version} from {url[:200]}, which is "
+                                                      f"not {registry}'s file of that name and version")
+                 for name, version, url in sorted(new - old)]
+    return hits
+
+
 def lockfiles(top, env, base, paths, now, reg, slow=False):
     work, notes = changes(top, env, base, paths)
     needed = len(uncached(work, reg.cache, now))
     if needed > CAP and not slow:
         raise FastError(f"{needed} registry lookups needed, more than {CAP} at commit (D-127): run "
                         f"`own fast --slow` once (about {needed} s, the answers are cached), then commit again")
-    hits = []
+    hits = _moved_files(top, env, base, paths)
     for item in work:
         if item[1] == GO:
             hits.extend(vet_go(item, now, reg))
@@ -897,24 +998,13 @@ def mal_index(osv_cache, ecosystem, registry):
 
 
 def npm_packages(text):
-    """{name: {version, ...}} of a package-lock.json (lockfileVersion 2 and 3 `packages`, 1 `dependencies`)."""
-    try:
-        data = json.loads(text) if text.strip() else {}
-    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
-        raise FastError(f"cannot read a staged package-lock.json: {exc}") from None
+    """{name: {version, ...}} of a package-lock.json, wherever each package is fetched from."""
     found = {}
-    for path, pkg in (data.get("packages") or {}).items() if isinstance(data, dict) else ():
-        if path and isinstance(pkg, dict) and isinstance(pkg.get("version"), str) and not pkg.get("link"):
-            found.setdefault(pkg.get("name") or path.rsplit("node_modules/", 1)[-1], set()).add(pkg["version"])
 
-    def walk(deps):
-        for name, pkg in (deps or {}).items():
-            if isinstance(pkg, dict):
-                if isinstance(pkg.get("version"), str):
-                    found.setdefault(name, set()).add(pkg["version"])
-                walk(pkg.get("dependencies"))
-    if isinstance(data, dict) and not data.get("packages"):
-        walk(data.get("dependencies"))
+    def add(name, pkg):
+        if isinstance(pkg.get("version"), str):
+            found.setdefault(name, set()).add(pkg["version"])
+    _npm_entries(text, add)
     return found
 
 
@@ -1022,9 +1112,14 @@ def datadog_index(cache, registry):
 
 
 def _lock_versions(top, env, spec, registry):
-    """{name: set of versions} the lockfile blob `spec` (`:path` staged, `HEAD:path`) holds; {} when it is absent."""
+    """{name: set of versions} the lockfile blob `spec` (`:0:path` staged, `HEAD:path`) holds; {} when it is absent."""
     text = (_blob(top, env, spec) or b"").decode("utf-8", "replace")
     return npm_packages(text) if registry == NPM else packages(registry, text)[0]
+
+
+def _entry(row):
+    """The list entry a malicious hit's key holds: OSV's id, or `datadog`, whose list has none (D-232)."""
+    return "datadog" if row[0].startswith("Datadog") else row[0]
 
 
 def _age_note(what, date, now):
@@ -1089,7 +1184,8 @@ def fetch_osv(cache, run=subprocess.run):
 
 def known_malicious(top, env, base, paths, osv_cache, datadog_cache=None, now=None):
     """Hits for each package version a staged lockfile adds or changes that OSV's `MAL-` list (D-131) or Datadog's
-    names (D-140) hold as malicious, and notes. A name a staged manifest adds has no version (D-169): a list entry for
+    names (D-140) hold as malicious, and notes. Each hit's key holds the list's entry, so an
+    acceptance of the package for another reason does not let it pass (D-232). A name a staged manifest adds has no version (D-169): a list entry for
     every version blocks, one that lists versions prints."""
     hits, notes = [], []
     for rel in paths:
@@ -1124,19 +1220,19 @@ def known_malicious(top, env, base, paths, osv_cache, datadog_cache=None, now=No
                 row, source = next(((index[name], source) for index, source in lists if index.get(name)), (None, ""))
                 if row:
                     every = "*" in row[1:]
-                    hits.append(Hit("package", f"{registry}:{name}", (
+                    hits.append(Hit("malicious", f"{registry}:{name}:{_entry(row)}", (
                         f"package: {registry} {name} is known malicious ({row[0]}, {source})" if every else
                         f"package: {registry} {name}: {row[0]} lists versions of it as malicious ({source}); "
                         f"{rel} pins none (D-169)"), blocks=every))
             continue
 
         old = _lock_versions(top, env, f"{base}:{rel}", registry) if base == "HEAD" else {}
-        for name, versions in sorted(_lock_versions(top, env, f":{rel}", registry).items()):
+        for name, versions in sorted(_lock_versions(top, env, f":0:{rel}", registry).items()):
             for version in sorted(versions - old.get(name, set())):
                 for index, source in lists:
                     row = index.get(_normal(registry, name))
                     if row and ("*" in row[1:] or version in row[1:]):
-                        hits.append(Hit("package", f"{registry}:{name}", f"package: {registry} {name} {version} is "
+                        hits.append(Hit("malicious", f"{registry}:{name}:{_entry(row)}", f"package: {registry} {name} {version} is "
                                         f"known malicious ({row[0]}, {source})"))
                         break
     return hits, [n for n in notes if n]
@@ -1303,7 +1399,7 @@ def lookalikes(top, env, base, paths, lists_cache, now=None):
         if registry not in (PYPI, NPM):
             continue
         added = sorted(manifest_added(top, env, base, rel)[0]) if file in MANIFESTS else \
-            sorted(set(_lock_versions(top, env, f":{rel}", registry)) -
+            sorted(set(_lock_versions(top, env, f":0:{rel}", registry)) -
                    set(_lock_versions(top, env, f"{base}:{rel}", registry) if base == "HEAD" else {}))
         if not added:
             continue

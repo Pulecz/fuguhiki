@@ -51,7 +51,8 @@ class TagPin(unittest.TestCase):
         self.assertEqual(self.look("v1")[0], tagpin.SAME)
         self.assertEqual(self.pins_path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.pins_path.parent.stat().st_mode & 0o777, 0o700)
-        self.assertEqual([p.name for p in self.pins_path.parent.iterdir()], ["pins.json"])   # no temp file left
+        self.assertEqual(sorted(p.name for p in self.pins_path.parent.iterdir()),
+                         ["pins.json", "pins.json.lock"])   # no temp file left
 
     def test_force_moved_tag_is_flagged_and_stays_flagged(self):
         self.look("v1")
@@ -78,6 +79,20 @@ class TagPin(unittest.TestCase):
         self.pins_path.write_text('{"schema": 0}')
         with self.assertRaises(tagpin.PinError):
             tagpin.Pins(self.pins_path)
+
+\
+    def test_two_runs_at_once_keep_both_pins_and_see_a_move(self):
+        """D-234: both read the file before either wrote it."""
+        first, second = tagpin.Pins(self.pins_path), tagpin.Pins(self.pins_path)
+        first.check(self.url, "v1", "a" * 40)
+        first.check(self.url, "v2", "b" * 40)
+        second.check(self.url, "v2", "c" * 40)
+        second.check(self.url, "v3", "d" * 40)
+        first.save()
+        second.save()
+        pins = tagpin.Pins(self.pins_path).pins
+        self.assertEqual({k.rpartition(" ")[2]: p["commit"][0] for k, p in pins.items()}, {"v1": "a", "v2": "b", "v3": "d"})
+        self.assertEqual([(m["tag"], m["pinned"][0], m["now"][0]) for m in second.moved], [("v2", "b", "c")])
 
 
 if __name__ == "__main__":

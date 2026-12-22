@@ -87,7 +87,8 @@ def reviewer_argv(tree, command, credentials=None, prototype=None, key_file=None
 def cargo_argv(tree, cargo_home, command, network=False):
     """`command` (a cargo argv) inside the D-103 sandbox over the owner's own code: the copy at `tree` writable at
     `/work/tree` and the working directory, `cargo_home` writable at `/work/cargo`, a fresh HOME. With `network`, the
-    fetch: the network and the resolver, nothing else of the host. Without it, the build and the fuzzing: no network,
+    fetch: the network and the resolver, nothing else of the host, and `/work` as the working directory, so that cargo
+    takes no configuration from the tree (D-234). Without it, the build and the fuzzing: no network,
     `CARGO_NET_OFFLINE`, and `RUSTC_BOOTSTRAP=1` so that Arch's stable rust takes cargo-fuzz's sanitizer flags (D-121,
     S12)."""
     tree, cargo_home = pathlib.Path(tree), pathlib.Path(cargo_home)
@@ -103,7 +104,7 @@ def cargo_argv(tree, cargo_home, command, network=False):
         argv += ["--ro-bind", path, path]
     argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/home",
              "--bind", str(tree.resolve()), TREE, "--bind", str(cargo_home.resolve()), CARGO_HOME,
-             "--dir", BUILD_HOME, "--chdir", TREE,
+             "--dir", BUILD_HOME, "--chdir", str(pathlib.PurePosixPath(TREE).parent) if network else TREE,
              "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "LANG", "C.UTF-8", "--setenv", "TMPDIR", "/tmp",
              "--setenv", "HOME", BUILD_HOME, "--setenv", "CARGO_HOME", CARGO_HOME]
     if not network:

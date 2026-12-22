@@ -15,6 +15,8 @@ import dataclasses
 import json
 import os
 import pathlib
+import posixpath
+import re
 import signal
 import subprocess
 import tempfile
@@ -54,6 +56,8 @@ class Outcome:
     notices: list = dataclasses.field(default_factory=list)
     tokens: dict | None = None
     tool_calls: list = dataclasses.field(default_factory=list)   # [name, path or pattern] per tool use, in order
+    lines_read: dict = dataclasses.field(default_factory=dict)   # {path: line numbers the Read tool returned} (D-231)
+    paths_read: list = dataclasses.field(default_factory=list)   # what Read, Grep and Glob returned something of (D-234)
     withheld: int = 0   # findings in a safeguard-stopped call's output: counted, never stored (T-121, D-037)
 
 
@@ -194,6 +198,48 @@ def tool_calls(events):
     return calls
 
 
+_NUMBERED = re.compile(r"^ *(\d+)(?:\t|\u2192)", re.M)
+
+
+def paths_read(events):
+    """The paths of the Read, Grep and Glob calls that returned something, as the model wrote them; a Glob's pattern is
+    part of its path (D-234)."""
+    asked, got = {}, []
+    for event in events:
+        message = event.get("message") if isinstance(event, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use" and isinstance(part.get("input"), dict):
+                given = part["input"]
+                pattern = str(given.get("pattern") or "") if part.get("name") == "Glob" else ""
+                asked[part.get("id")] = posixpath.join(str(given.get("file_path") or given.get("path") or ""), pattern)
+            elif part.get("type") == "tool_result" and asked.get(part.get("tool_use_id")) and not part.get("is_error"):
+                got.append(asked[part["tool_use_id"]])
+    return got
+
+
+def lines_read(events):
+    """{path: set of line numbers} the Read tool returned: a call that failed returned none, and one that asked for the
+    first page returned that page only (D-231)."""
+    asked, got = {}, {}
+    for event in events:
+        message = event.get("message") if isinstance(event, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use" and part.get("name") == "Read" and isinstance(part.get("input"), dict):
+                asked[part.get("id")] = part["input"].get("file_path")
+            elif part.get("type") == "tool_result" and asked.get(part.get("tool_use_id")) and not part.get("is_error"):
+                text = part.get("content")
+                if isinstance(text, list):
+                    text = "\n".join(str(p.get("text") or "") for p in text if isinstance(p, dict))
+                got.setdefault(asked[part["tool_use_id"]], set()).update(map(int, _NUMBERED.findall(str(text or ""))))
+    return got
+
+
 def parse(stdout, model):
     """Judge one call's stdout against the requested model (D-009, D-031, D-032, D-037).
 
@@ -210,7 +256,7 @@ def parse(stdout, model):
 
     events = [e for e in events if isinstance(e, dict)]
     notices = _safeguard_notices(events)
-    calls = tool_calls(events)
+    calls, lines, paths = tool_calls(events), lines_read(events), paths_read(events)
     results = [e for e in events if e.get("type") == "result"]
     if not results:
         return Outcome(ERROR, reasons=["no result event in the output"], notices=notices, tool_calls=calls)
@@ -236,15 +282,16 @@ def parse(stdout, model):
         reasons.append("result has no structured_output")
     if reasons:
         return Outcome(ERROR, reasons=reasons, billed_models=billed, cost_usd=cost, notices=notices, tokens=tokens,
-                       tool_calls=calls)
+                       tool_calls=calls, lines_read=lines, paths_read=paths)
 
     if notices:
         # the output is kept out of every store (D-037, D-193), but how many findings it held is said (T-121)
         found = answer.get("findings") if isinstance(answer, dict) else None
         return Outcome(INCONCLUSIVE, reasons=["safeguard stop (D-032, D-037)"], billed_models=billed,
-                       cost_usd=cost, notices=notices, tokens=tokens, tool_calls=calls,
+                       cost_usd=cost, notices=notices, tokens=tokens, tool_calls=calls, lines_read=lines, paths_read=paths,
                        withheld=len(found) if isinstance(found, list) else 0)
-    return Outcome(OK, answer=answer, billed_models=billed, cost_usd=cost, tokens=tokens, tool_calls=calls)
+    return Outcome(OK, answer=answer, billed_models=billed, cost_usd=cost, tokens=tokens, tool_calls=calls,
+                   lines_read=lines, paths_read=paths)
 
 
 def _write_raw(path, text):

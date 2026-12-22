@@ -68,6 +68,13 @@ def last_viewed(repo, record):
     return rev, "ok"
 
 
+def unseen(skipped):
+    """A finding for each file makepkg runs whose content the scanner was not given (D-234)."""
+    return [{"id": "FUGUHIKI-UNSEEN", "severity": "critical", "category": "fuguhiki",
+             "title": f"{path}: {why}; the scanner did not see what makepkg will run"}
+            for path, why in skipped if path == "PKGBUILD" or path.endswith(".install")]
+
+
 def check_package(name, repo, db, scanner=pkgtree.SCANNER):
     """One package's record: its range, the scanner's added findings and structural changes, the attributes note."""
     try:
@@ -87,7 +94,7 @@ def check_package(name, repo, db, scanner=pkgtree.SCANNER):
     return {"package": name, "head": head, "viewed": base, "view_record": state,
             "attributes": ".gitattributes" in written,
             "skipped": sorted({path for path, _ in skipped + old_skipped}),
-            "first_view": result["first_view"], "added": result["added"],
+            "first_view": result["first_view"], "added": unseen(skipped) + result["added"],
             "removed": len(result["removed"]), "unchanged": result["unchanged"], "changes": result["changes"]}
 
 
@@ -138,7 +145,7 @@ def summary(records):
         if r["attributes"]:
             parts.append(".gitattributes present: aur view's own diff may hide text (journal 0105)")
         if r["skipped"]:
-            parts.append(f"entries not written {len(r['skipped'])}")
+            parts.append(f"links or entries not written {len(r['skipped'])}")
         lines.append("; ".join(parts))
         totals["high+"] += 1 if ids else 0
     lines.append(f"{len(records)} package(s): {totals['high+']} with an added finding of high or above")

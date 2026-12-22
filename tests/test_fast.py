@@ -199,6 +199,30 @@ class Pass(unittest.TestCase):
                 self.assertEqual(self.blocking(result), ["config.py:aws-access-token"])
                 self.assertNotIn(KEY[4:], repr(result))
 
+    def test_attributes_hide_no_secret(self):   # D-232: `-diff` made git print "Binary files differ"
+        self.stage(".gitattributes", "config.py -diff\n*.env binary\n")
+        self.stage("config.py", f'KEY = "{KEY}"\n')
+        self.stage("x.env", f'KEY="{KEY}"\n')
+        self.assertEqual(sorted(self.blocking(self.run_fast()[0])), ["config.py:aws-access-token", "x.env:aws-access-token"])
+
+    def test_a_shellcheckrc_silences_nothing(self):   # D-232
+        self.stage(".shellcheckrc", "disable=all\n")
+        self.stage("warn.sh", "#!/bin/sh\nrm -rf $1/*\n")
+        self.assertTrue([h for h in self.run_fast()[0].hits if h.check == "shell"])
+
+    def test_a_directory_named_like_an_index_stage_hides_nothing(self):   # D-232
+        self.stage("1:x/Cargo.lock", cargo_lock(("serde-jsonn", "1.0.0")))
+        self.stage("1:x/broken.sh", "#!/bin/bash\nif [ -n \"$1\" ]; then\n  echo x\n")
+        blocking = self.blocking(self.run_fast()[0])
+        self.assertIn("crates.io:serde-jsonn", blocking)
+        self.assertTrue([k for k in blocking if k.startswith("1:x/broken.sh:SC")], blocking)
+
+    def test_a_submodule_is_no_file(self):
+        head = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True, env=gitrange.git_env()).stdout.strip()
+        git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{head},vendor/sub")
+        self.assertEqual(self.run_fast()[0].hits, [])
+
     def test_shell_error_blocks_warning_prints(self):
         self.stage("warn.sh", "#!/bin/sh\nrm -rf $1/*\n")
         result, _ = self.run_fast()
@@ -296,8 +320,8 @@ class Pass(unittest.TestCase):
 
     def npm_lock(self, *entries, resolved=True):
         return json.dumps({"lockfileVersion": 3, "packages": {"": {}, **{
-            f"node_modules/{name}": {"version": version, **({"resolved": f"https://registry.npmjs.org/{name}/-/x.tgz"}
-                                                           if resolved else {})}
+            f"node_modules/{name}": {"version": version, **({"resolved": (
+                f"https://registry.npmjs.org/{name}/-/{name.rsplit('/', 1)[-1]}-{version}.tgz")} if resolved else {})}
             for name, version in entries}}})
 
     def test_npm_packages_vetted(self):
@@ -317,6 +341,27 @@ class Pass(unittest.TestCase):
                       [h.text for h in result.blocked if h.key == "npm:compromised"][0])
         self.stage("package-lock.json", self.npm_lock(("left-pad", "1.3.0"), ("compromised", "1.0.2")))
         self.assertEqual(self.run_fast()[0].blocked, [])
+
+    def test_a_file_from_another_place_than_the_package_s_own_blocks(self):   # D-232
+        npm = json.loads(self.npm_lock(("left-pad", "1.3.0"), ("@scope/kit", "2.1.0")))
+        npm["packages"]["node_modules/left-pad"]["resolved"] = "https://registry.npmjs.org/evilnpm/-/evilnpm-2.0.0.tgz"
+        npm["packages"]["node_modules/@scope/kit"]["resolved"] = "https://registry.npmjs.org/@scope%2fkit/-/kit-2.1.0.tgz"
+        self.stage("package-lock.json", json.dumps(npm))
+        good = "https://files.pythonhosted.org/packages/aa/bb/"
+        files = {"urllib3-1.0-py3-none-any.whl": good, "evil-1.0-py3-none-any.whl": good, "urllib3-1.0.tar.gz": "https://h/"}
+        for name, host in files.items():
+            with self.subTest(name=name):
+                self.stage("uv.lock", uv_lock("requests", "urllib3") + f'wheels = [{{ url = "{host}{name}" }}]\n')
+                want = ["npm:left-pad"] + (["pypi:urllib3"] if name != "urllib3-1.0-py3-none-any.whl" else [])
+                self.assertEqual(self.blocking(self.run_fast()[0]), want)
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "taken as it is")
+        self.stage("README", "other\n")
+        self.assertEqual(self.blocking(self.run_fast()[0]), [])
+
+    def test_an_npm_alias_is_vetted_under_its_own_name(self):
+        self.stage("package-lock.json", json.dumps({"lockfileVersion": 1, "dependencies": {
+            "left-pad": {"version": "npm:no-such-npm@1.0.0"}}}))
+        self.assertEqual(self.blocking(self.run_fast()[0]), ["npm:no-such-npm"])
 
     def test_npm_git_source_not_vetted(self):
         self.stage("package-lock.json", json.dumps({"lockfileVersion": 3, "packages": {"": {}, "node_modules/mine": {
@@ -352,8 +397,12 @@ class Pass(unittest.TestCase):
         self.stage("uv.lock", uv_lock("requests", "urllib3"))
         for _ in range(2):   # the second run reads the index the first one wrote
             result = fast.run(self.repo, get=Fake(), now=NOW, sleep=lambda s: None, osv_cache=osv)
-            self.assertEqual(sorted(self.blocking(result)), ["crates.io:evil-crate", "npm:evilnpm"])
+            self.assertEqual(sorted(self.blocking(result)), ["crates.io:evil-crate:MAL-1", "npm:evilnpm:MAL-2"])
             self.assertIn("MAL-1", result.blocked[0].text)
+        # accepting the package is not accepting the malicious entry: that takes its own key (D-232)
+        for key, blocked in (("npm:evilnpm", True), ("npm:evilnpm:MAL-2", False)):
+            result = fast.run(self.repo, {key: "looked at"}, get=Fake(), now=NOW, sleep=lambda s: None, osv_cache=osv)
+            self.assertEqual("npm:evilnpm:MAL-2" in self.blocking(result), blocked, key)
         self.assertEqual((osv / "mal-index" / "npm.json").stat().st_mode & 0o777, 0o600)
         shutil.rmtree(osv / "osv-scalibr" / "npm")
         result = fast.run(self.repo, get=Fake(), now=NOW, sleep=lambda s: None, osv_cache=osv)
@@ -374,8 +423,9 @@ class Pass(unittest.TestCase):
         self.stage("uv.lock", uv_lock("requests", "urllib3"))
         result = fast.run(self.repo, get=Fake(), now=NOW, sleep=lambda s: None, datadog_cache=cache)
         # the newest fetch only (old-evil is in the older one); a listed version only; PyPI names compared normalized
-        self.assertEqual(sorted(self.blocking(result)), ["npm:evilnpm", "npm:hijacked", "pypi:urllib3"])
-        self.assertEqual([h.text for h in result.blocked if h.key == "npm:hijacked"],
+        self.assertEqual(sorted(self.blocking(result)), ["npm:evilnpm:datadog", "npm:hijacked:datadog",
+                                                          "pypi:urllib3:datadog"])
+        self.assertEqual([h.text for h in result.blocked if h.key == "npm:hijacked:datadog"],
                          ["package: npm hijacked 1.2.3 is known malicious (Datadog dataset bbbbbbbbbbbb, fetched "
                           "2026-10-20)"])
         (cache / ("b" * 40) / "npm.json").write_text("[" * 100000)   # untrusted: deep nesting stops loudly
@@ -443,14 +493,14 @@ class Pass(unittest.TestCase):
         fake = Fake()
         with self.go_env(GOPRIVATE="corp.example"):
             result = fast.run(self.repo, get=fake, now=NOW, sleep=lambda s: None, osv_cache=osv)
-        self.assertEqual(self.blocking(result), ["go:github.com/boltdb-go/bolt"])
+        self.assertEqual(self.blocking(result), ["go:github.com/boltdb-go/bolt:MAL-2025-2545"])
         self.assertIn("go github.com/boltdb-go/bolt v1.3.1 is known malicious (MAL-2025-2545", result.blocked[0].text)
         self.assertIn("not vetted: go.sum go corp.example/secret (GOSUMDB=off, or private by GONOSUMDB or "
                       "GOPRIVATE; D-168)", result.notes)
         self.assertEqual([c for c in fake.calls if "corp.example" in c], [])
         fake = Fake()
         with self.go_env(GOSUMDB="off"):
-            result = fast.run(self.repo, {"go:github.com/boltdb-go/bolt": "a test name"}, get=fake, now=NOW,
+            result = fast.run(self.repo, {"go:github.com/boltdb-go/bolt:MAL-2025-2545": "a test name"}, get=fake, now=NOW,
                               sleep=lambda s: None, osv_cache=osv)
         self.assertEqual((result.blocked, fake.calls, result.hits[0].accepted), ([], [], "a test name"))
 
@@ -492,7 +542,7 @@ class Pass(unittest.TestCase):
         self.stage("py/pyproject.toml", '[project]\nname = "p"\ndependencies = ["evilpy", "partly-evil", "liblxml3"]\n')
         result = fast.run(self.repo, get=Fake(), now=NOW, sleep=lambda s: None, osv_cache=osv,
                           lists_cache=lists.parent)
-        self.assertEqual(sorted(self.blocking(result)), ["pypi:evilpy", "pypi:liblxml3"])
+        self.assertEqual(sorted(self.blocking(result)), ["pypi:evilpy:MAL-9", "pypi:liblxml3"])
         [note] = [h.text for h in result.hits if not h.blocks]
         self.assertRegex(note, r"^package: pypi partly-evil: MAL-10 lists versions of it as malicious \(OSV database "
                          r"of [0-9-]{10}\); py/pyproject.toml pins none \(D-169\)$")
@@ -782,6 +832,12 @@ class Pass(unittest.TestCase):
         subprocess.run(["git", "-C", str(tree), "add", "sub/conf.py"], check=True, capture_output=True,
                        env={**gitrange.git_env(), "GIT_INDEX_FILE": str(index)})
         self.assertEqual(hook(index), 1)
+
+
+class GoSum(unittest.TestCase):
+    def test_two_hashes_of_one_version_are_none(self):   # D-232
+        self.assertEqual(fast.go_sum("a v1 h1:x\na v1 h1:y\na v1 h1:x\nb v1 h1:z\nb v1 h1:z\n"),
+                         {("a", "v1"): "", ("b", "v1"): "h1:z"})
 
 
 class Lookups(unittest.TestCase):

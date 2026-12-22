@@ -12,6 +12,8 @@ row per call. A commit's coverage is the worst status of the latest run that cov
 `review` a check that did not run, which the gate counts (D-059, D-063).
 """
 import datetime
+import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -50,7 +52,8 @@ def inside_repo(path):
 
 def finding_id(finding):
     blob = "\x00".join([finding["check"], finding["tool"], finding["file"], *finding["lines"]])
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    # surrogateescape: a file name that is not UTF-8 is a name too, and the id of any other finding stays as it was
+    return hashlib.sha256(blob.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
 def advisory_key(row):
@@ -74,6 +77,18 @@ def same_advisory(row, finding):
 
 def _now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _alone(change):
+    """One reader-changer-writer of a project's findings at a time (D-231): `own floor` and `own review` at once each
+    read the file, and the second to write dropped what the first had found."""
+    @functools.wraps(change)
+    def held(self, name, *args, **kwargs):
+        lock = self._path(name, ".lock")
+        with open(os.open(lock, os.O_WRONLY | os.O_CREAT, 0o600), "w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            return change(self, name, *args, **kwargs)
+    return held
 
 
 class Store:
@@ -122,6 +137,7 @@ class Store:
     def _save(self, name, rows):
         self._write(self._path(name, ".jsonl"), "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
 
+    @_alone
     def record(self, name, finding, reopen=False):
         """Add a finding as open, or return the one already recorded with the same id (seen again). Seen again, its
         severity and tool version follow the newest sweep (a newer advisory score or rule), its status stays, except
@@ -159,6 +175,7 @@ class Store:
         self._save(name, rows)
         return row
 
+    @_alone
     def merge_alias_splits(self, name):
         """D-223: rows stored before it may hold one advisory twice, under an alias list and a longer one. Each such
         group becomes its oldest row (by `first_seen`): its id stays and the others' ids go into its `merged` list,
@@ -210,6 +227,7 @@ class Store:
         return next((r for r in rows if r["id"] == fid), None) or \
             next((r for r in rows if fid in r.get("merged", ())), None)
 
+    @_alone
     def set_status(self, name, fid, status, reason=""):
         if status not in STATUSES:
             raise StoreError(f"status {status!r} is not one of {', '.join(STATUSES)}")
@@ -223,6 +241,7 @@ class Store:
         self._save(name, rows)
         return row
 
+    @_alone
     def set_verdict(self, name, fid, verdict, reason=""):
         """Record a project's answer to a finding it was sent (D-154). `not-a-bug` and `accepted-risk` also accept the
         finding, the reason prefixed with the answer (D-059 needs the reason); `real` leaves the status to the next
@@ -241,6 +260,7 @@ class Store:
         self._save(name, rows)
         return row
 
+    @_alone
     def annotate(self, name, fid, note):
         """Add a note to a finding: another reviewer's answer to it as a hint (D-118). Its status and reason stay; only
         the owner closes a finding. The newest `MAX_NOTES` notes are kept."""
@@ -252,6 +272,7 @@ class Store:
         self._save(name, rows)
         return row
 
+    @_alone
     def close_unreported(self, name, tools, seen, pin):
         """D-114: mark fixed each open floor finding whose tool is in `tools` ({tool: version}, the checks of this sweep
         that ran) and whose id is not in `seen`. A reviewer finding (check `review`) is never closed here. Returns the
@@ -267,10 +288,11 @@ class Store:
             self._save(name, rows)
         return closed
 
-    def mark_sweep(self, name, when=None, pin=None, checks=None):
+    def mark_sweep(self, name, when=None, pin=None, checks=None, unread=None):
         """The last sweep: when, at which pin, and per check its tool version, status and counts (T-044). A check
-        whose status is `failed` or `refused` did not run; the gate counts it (D-059)."""
-        record = {"last_sweep": when or _now(), "pin": pin, "checks": checks or {}}
+        whose status is `failed` or `refused` did not run; the gate counts it (D-059). `unread` counts what the scan
+        left out, by reason (D-230)."""
+        record = {"last_sweep": when or _now(), "pin": pin, "checks": checks or {}, "unread": dict(unread or {})}
         self._write(self._path(name, ".sweep.json"), json.dumps(record, sort_keys=True) + "\n")
 
     def sweep(self, name):
@@ -283,9 +305,12 @@ class Store:
 
     def checks_not_run(self, name):
         """Tools of the last sweep that failed or were refused, by name, and `review` when a reviewed commit is not
-        covered OK (D-109)."""
-        tools = sorted(t for t, c in self.sweep(name).get("checks", {}).items() if c.get("status") in NOT_RUN)
-        if any(s != "OK" for s in self.review_coverage(name).values()):
+        covered OK (D-109). A project never swept has not run its `floor`, one never reviewed its `review` (D-231)."""
+        sweep, coverage = self.sweep(name), self.review_coverage(name)
+        tools = sorted(t for t, c in sweep.get("checks", {}).items() if c.get("status") in NOT_RUN)
+        if not sweep:
+            tools.append("floor")
+        if not coverage or any(s != "OK" for s in coverage.values()):
             tools.append("review")
         return tools
 
@@ -413,6 +438,8 @@ class Store:
         for rows in runs.values():   # dicts keep insertion order: later runs overwrite earlier ones
             parts = {row.get("part", 0): row for row in rows}
             per_run = {}
+            if len(parts) < rows[0].get("parts", 0):   # stopped before its last call: nobody saw the rest (D-231)
+                per_run = dict.fromkeys(rows[0]["commits"], "INCONCLUSIVE")
             for row in parts.values():
                 for commit in row["commits"]:
                     per_run[commit] = max(per_run.get(commit, "OK"), row["status"], key=REVIEW_STATUSES.index)

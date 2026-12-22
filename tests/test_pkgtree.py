@@ -77,7 +77,7 @@ class Trees(Base):
     def test_tree_ignores_attributes_and_writes_links_as_text(self):
         written, skipped = pkgtree.write_tree(self.repo, self.v2, self.tmp / "new")
         self.assertEqual(sorted(written), [".gitattributes", "PKGBUILD", "link", "x.install"])
-        self.assertEqual(skipped, [])
+        self.assertEqual(skipped, [("link", pkgtree.SYMLINK)])   # written, and said (D-234)
         self.assertIn("evil.example", (self.tmp / "new" / "PKGBUILD").read_text())
         link = self.tmp / "new" / "link"
         self.assertFalse(link.is_symlink())

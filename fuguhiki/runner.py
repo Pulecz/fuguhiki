@@ -19,7 +19,7 @@ import re
 import secrets
 import sys
 
-from fuguhiki import __version__, invoke, packs, prefilter, report
+from fuguhiki import __version__, gitrange, invoke, packs, prefilter, report
 
 # A chunk is retried this many extra times after a first ERROR (3 attempts in all) before it is banked INCONCLUSIVE.
 CHUNK_RETRIES = 2
@@ -227,7 +227,6 @@ def _worst(verdicts):
     return max(verdicts, key=lambda v: _RANK.get(v, _RANK[report.INCONCLUSIVE]))
 
 
-_SECTION = re.compile(r"^diff --(?:git a/(\S+) b/(\S+)|cc (\S+)|combined (\S+))", re.MULTILINE)
 _PATH = re.compile(r"[A-Za-z0-9_.\-*]+(?:/[A-Za-z0-9_.\-*]+)+|[A-Za-z0-9_\-*]+\.[A-Za-z0-9*]+")
 
 
@@ -239,24 +238,39 @@ _OTHER_PARTS = re.compile(r"\b(?:other|remaining) parts?\b|\bparts? \d|\bseparat
                           re.IGNORECASE)
 
 
-def _not_given(entry, multi_part):
+def _covers(path, files):
+    """True when `path`, as a reviewer writes one, names one of `files`: it equals it, ends it, holds it as a directory,
+    or matches it as a glob (`crates/uv-workspace*`, T-043)."""
+    return any(fnmatch.fnmatchcase(f, pat) for f in files for pat in (path, path + "/*", "*/" + path))
+
+
+def _names_own(entry, own):
+    """True when the entry names a file this very call was given: then it is material not read, whatever else it says."""
     text = str(entry)
-    return bool(_OUTSIDE.search(text)) or (multi_part and bool(_OTHER_PARTS.search(text)))
+    return any(_covers(p, own) for p in _PATH.findall(text)) or any(
+        re.search(rf"(?<![\w./-]){re.escape(f)}(?![\w/-])", text) for f in own)
+
+
+def _not_given(entry, multi_part, own=frozenset(), siblings=frozenset()):
+    """The phrases are looked for outside the file names, which the commit's author chose: a directory called `outside
+    the diff` says nothing (D-229). An entry that names a file of this call never counts as "in the other parts"."""
+    text = str(entry)
+    names = {name for f in own | siblings for name in (f, *f.split("/")) if " " in name}
+    for name in sorted(names, key=len, reverse=True):
+        text = text.replace(name, "")
+    return bool(_OUTSIDE.search(text)) or (multi_part and bool(_OTHER_PARTS.search(text)) and not _names_own(entry, own))
 
 
 def _chunk_files(chunk):
-    return {p for m in _SECTION.finditer(chunk) for p in m.groups() if p}
+    return {path for kind, path, _ in gitrange.patch(chunk) if kind in ("file", "old")}
 
 
-def _in_sibling(entry, sibling_files):
+def _in_sibling(entry, sibling_files, own=frozenset()):
     """An unexamined entry that names only files another chunk of the same commit holds: that file is reviewed in its
-    own call (T-037, D-082). A path covers a sibling file it equals, ends, holds as a directory, or matches as a glob
-    (`crates/uv-workspace*`, T-043). An entry with no path, or any path covering no sibling file, is kept."""
+    own call (T-037, D-082). An entry with no path, or any path covering no sibling file, is kept, and so is one that
+    also names a file of this call: `src/a.py` ends another chunk's `x/src/a.py` too (D-229)."""
     paths = _PATH.findall(str(entry))
-    if not paths:
-        return False
-    return all(any(fnmatch.fnmatchcase(f, pat) for f in sibling_files for pat in (p, p + "/*", "*/" + p))
-               for p in paths)
+    return bool(paths) and not _names_own(entry, own) and all(_covers(p, sibling_files) for p in paths)
 
 
 def combine(unit, rows):
@@ -274,7 +288,14 @@ def combine(unit, rows):
         return invoke.Outcome(invoke.INCONCLUSIVE, reasons=["not reviewed (run stopped before this unit)"])
 
     files = [_chunk_files(c) for c in unit.chunks]
+    left = {p for p in (gitrange.header_path(u.what) for u in unit.unread) if p}   # too large for any call: unread
     findings, unexamined, notices, reasons, verdicts = [], [], [], [], []
+    recorded = {row.get("chunk", 0) for row in rows}
+    for i in range(len(unit.chunks)):
+        if i not in recorded:      # a stopped run leaves such a unit; its other chunks cannot make it CLEAN (D-229)
+            reasons.append(f"chunk {i} not reviewed (the run stopped before it)")
+            unexamined.append(reasons[-1])
+            verdicts.append(report.INCONCLUSIVE)
     cost = None
     tokens = None
     any_ok = False
@@ -291,7 +312,9 @@ def combine(unit, rows):
             listed = answer["unexamined"] if isinstance(answer.get("unexamined"), list) else []
             i = row.get("chunk", 0)
             sibling = set().union(*(f for j, f in enumerate(files) if j != i)) if len(files) > 1 else set()
-            kept = [e for e in listed if not _in_sibling(e, sibling) and not _not_given(e, len(files) > 1)]
+            given = (files[i] if i < len(files) else set()) | left
+            kept = [e for e in listed if not _in_sibling(e, sibling, given)
+                    and not _not_given(e, len(files) > 1, given, sibling)]
             unexamined += kept
             verdict = answer.get("verdict")
             severe = any(isinstance(f, dict) and f.get("severity") in ("MEDIUM", "HIGH", "CRITICAL") for f in own)
@@ -318,9 +341,12 @@ def run_tokens(out_dir):
     return total
 
 
-def load_results(out_dir):
-    """The recorded chunk outcomes grouped per unit, unit id -> chunk rows, for the merge/report step (T-013)."""
-    rows = {}
+def load_results(out_dir, pack, model):
+    """The recorded chunk outcomes grouped per unit, unit id -> chunk rows, for the merge/report step (T-013): only
+    those of this pack, model and version. A row another model or pack left in a reused directory answers nothing here
+    (D-229)."""
+    rows, pack_hash = {}, packs.pack_hash(pack)
     for row in _live_rows(_read_rows(pathlib.Path(out_dir) / "results.jsonl")):
-        rows.setdefault(row["unit"], []).append(row)
+        if row["key"] == cache_key(row["unit"], pack_hash, model, row.get("chunk", 0)):
+            rows.setdefault(row["unit"], []).append(row)
     return rows

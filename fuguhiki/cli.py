@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 from fuguhiki import aurview, gitrange, invoke, packs, pkgtree, pr, prefilter, report, runner, sandbox
 from fuguhiki.own import fast, floor, fuzz, profile, reader, review, stamp, status, store, sweep
+from fuguhiki.terminal import say
 
 
 def audit(repo, spec, pack_name, model, out, claude="claude", timeout=600):
@@ -36,15 +37,23 @@ def audit(repo, spec, pack_name, model, out, claude="claude", timeout=600):
     return run, markdown
 
 
-def _review_range(repo, base, head, pack, model, out, claude, timeout):
+def _review_range(repo, base, head, pack, model, out, claude, timeout, max_calls=None):
     """gitrange units of base..head, reviewed (resumable, cached) and merged with the prefilter's flags."""
-    units = list(gitrange.units(repo, base, head))
+    units = list(gitrange.units(repo, base, head)) if max_calls is None else _pr_units(repo, base, head, max_calls)
     run = runner.run_units(units, pack, model, out, claude=claude, timeout=timeout)
-    results = runner.load_results(out)
+    results = runner.load_results(out, pack, model)
     return run, [report.merge(u, prefilter.flags(pack, u), runner.combine(u, results.get(u.commit, []))) for u in units]
 
 
-def pr_review(remote, ref, target, model, out, state, claude="claude", timeout=600):
+def _pr_units(mirror, base, head, max_calls):
+    """A pull request's units, none loaded when its commits alone are over the cap (D-229)."""
+    pr.within(len(gitrange.commits(mirror, base, head)), max_calls)
+    units = list(gitrange.units(mirror, base, head))
+    pr.within(sum(max(1, len(u.chunks)) for u in units), max_calls, "call(s)")
+    return units
+
+
+def pr_review(remote, ref, target, model, out, state, claude="claude", timeout=600, max_calls=pr.MAX_CALLS):
     """A stranger's PR (T-035, D-136): fetched into fuguhiki's mirror, reviewed with the `pr` pack, the draft written
     0600 under `out` for the owner. Returns (run, summary lines): the lines are all a session may read."""
     if not invoke.is_full_model_id(model):
@@ -54,7 +63,7 @@ def pr_review(remote, ref, target, model, out, state, claude="claude", timeout=6
     out_path = pathlib.Path(out)
     out_path.mkdir(parents=True, exist_ok=True, mode=0o700)
     out_path.chmod(0o700)
-    run, verdicts = _review_range(mirror, base, head, pack, model, out_path, claude, timeout)
+    run, verdicts = _review_range(mirror, base, head, pack, model, out_path, claude, timeout, max_calls)
     name = pathlib.PurePosixPath(urlparse(remote).path).name.removesuffix(".git") or "pr"
     report.write(verdicts, name, f"{base[:12]}..{head[:12]} ({ref} into {target})", model, out_path)
     for path in out_path.iterdir():   # the report quotes the PR's lines: the owner's to read, no one else's
@@ -64,10 +73,10 @@ def pr_review(remote, ref, target, model, out, state, claude="claude", timeout=6
                                                                  f"{out_path / f'report-{name}.md'}"]
 
 
-def pr_plan(remote, ref, target, state):
+def pr_plan(remote, ref, target, state, max_calls=pr.MAX_CALLS):
     """The units and their size, nothing called: one line per commit, no text of the PR."""
     mirror, base, head = pr.fetch(remote, ref, target, state)
-    units = list(gitrange.units(mirror, base, head))
+    units = _pr_units(mirror, base, head, max_calls)
     prompt = len(packs.load("pr").system_prompt.encode("utf-8"))
     calls = sum(max(1, len(u.chunks)) for u in units)
     size = sum(u.size for u in units)
@@ -97,6 +106,8 @@ def main(argv=None):
     pq.add_argument("--model", required=True, help="full model id, e.g. claude-sonnet-5-5")
     pq.add_argument("--out", required=True, help="output directory, made 0700; its report is for the owner only")
     pq.add_argument("--plan", action="store_true", help="fetch and print the commits and their size; call nothing")
+    pq.add_argument("--max-calls", type=int, default=pr.MAX_CALLS, metavar="N",
+                    help="stop before the first call when the pull request needs more than N (default: %(default)s)")
     pq.add_argument("--state", help="where the mirror lives (default: $XDG_STATE_HOME/fuguhiki)")
     pq.add_argument("--claude", default="claude", help="the claude binary (default: claude)")
     pq.add_argument("--timeout", type=int, default=600, help="per-unit timeout in seconds")
@@ -168,7 +179,8 @@ def main(argv=None):
                     "--reason; stats: the run log's counts per repo (D-166)")
     fa.add_argument("--days", type=int, default=7, help="with stats: how far back (default 7)")
     fa.add_argument("--repo", default=".", help="the repo being committed (default: the current directory)")
-    fa.add_argument("--package", help="with accept: REGISTRY:NAME (crates.io, pypi, npm or go)")
+    fa.add_argument("--package", help="with accept: REGISTRY:NAME (crates.io, pypi, npm or go); for a known malicious "
+                    "entry the key the blocked line prints, REGISTRY:NAME:ENTRY (D-232)")
     fa.add_argument("--secret", help="with accept: FILE:RULE, as the blocked line printed it, with the file staged; it "
                     "holds in this repo for the staged lines only (D-165)")
     fa.add_argument("--reason", help="with accept: why it may pass (required)")
@@ -198,9 +210,9 @@ def main(argv=None):
     if (args.command in ("audit", "pr")
             or args.command == "own" and (args.own_command == "review" or args.own_command == "sweep" and args.review)):
         try:
-            print(invoke.billing().line(), flush=True)
+            say(invoke.billing().line(), flush=True)
         except invoke.BillingError as exc:
-            print(f"fuguhiki: {exc}", file=sys.stderr)
+            say(f"fuguhiki: {exc}", file=sys.stderr)
             return 2
 
     if args.command == "own":
@@ -210,30 +222,34 @@ def main(argv=None):
         try:
             records = aurview.check(args.dir, args.view_db, scanner=args.scanner)
         except (aurview.AurViewError, pkgtree.PkgTreeError, gitrange.GitError, OSError) as exc:
-            print(f"fuguhiki: {exc}", file=sys.stderr)
+            say(f"fuguhiki: {exc}", file=sys.stderr)
             return 2
         if args.json:
             print(json.dumps(aurview.report(records, args.dir), indent=1))
         else:
-            print("\n".join(aurview.summary(records)))
+            say(*aurview.summary(records))
         return 0
 
     if args.command == "pr":
         state = args.state or str(store.default_root().parent)
         try:
             if args.plan:
-                print("\n".join(pr_plan(args.remote, args.ref, args.target, state)))
+                say(*pr_plan(args.remote, args.ref, args.target, state, args.max_calls))
                 return 0
             run, lines = pr_review(args.remote, args.ref, args.target, args.model, args.out, state,
-                                   claude=args.claude, timeout=args.timeout)
-        except (ValueError, pr.PrError, gitrange.GitError, FileNotFoundError, RuntimeError) as exc:
-            print(f"fuguhiki: {exc}", file=sys.stderr)
+                                   claude=args.claude, timeout=args.timeout, max_calls=args.max_calls)
+        except gitrange.GitError as exc:   # it may quote a path of the pull request
+            say(f"fuguhiki: git failed on the fetched commits; what it said is in "
+                f"{pr.keep(pathlib.Path(state) / 'pr', str(exc).encode())}", file=sys.stderr)
             return 2
-        print("\n".join(lines))
-        print(f"reviewed {len(run.reviewed)}, resumed {len(run.skipped)}; "
+        except (ValueError, pr.PrError, FileNotFoundError, RuntimeError) as exc:
+            say(f"fuguhiki: {exc}", file=sys.stderr)
+            return 2
+        say(*lines)
+        say(f"reviewed {len(run.reviewed)}, resumed {len(run.skipped)}; "
               f"{invoke.token_line(runner.run_tokens(args.out))}")
         if run.stopped:
-            print(f"stopped: {'; '.join(run.stop_reason)} (rerun to resume)", file=sys.stderr)
+            say(f"stopped: {'; '.join(run.stop_reason)} (rerun to resume)", file=sys.stderr)
             return 1
         return 0
 
@@ -242,13 +258,13 @@ def main(argv=None):
             run, _ = audit(args.repo, args.spec, args.pack, args.model, args.out,
                            claude=args.claude, timeout=args.timeout)
         except (ValueError, gitrange.GitError, FileNotFoundError, RuntimeError) as exc:  # RuntimeError: T-025 F10
-            print(f"fuguhiki: {exc}", file=sys.stderr)
+            say(f"fuguhiki: {exc}", file=sys.stderr)
             return 2
         reviewed, skipped = len(run.reviewed), len(run.skipped)
-        print(f"reviewed {reviewed}, resumed {skipped}; {invoke.token_line(runner.run_tokens(args.out))}; "
+        say(f"reviewed {reviewed}, resumed {skipped}; {invoke.token_line(runner.run_tokens(args.out))}; "
               f"draft in {args.out}")
         if run.stopped:
-            print(f"stopped: {'; '.join(run.stop_reason)} (rerun to resume)", file=sys.stderr)
+            say(f"stopped: {'; '.join(run.stop_reason)} (rerun to resume)", file=sys.stderr)
             return 1
         return 0
     return 2
@@ -263,35 +279,37 @@ def _floor(args):
             raise store.StoreError(f"no profile {args.profile!r} in {st.root / 'profiles'}")
         done = floor.sweep(st, prof, args.pin)
     except (store.StoreError, profile.ProfileError, floor.FloorError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     return _floor_report(prof, done)
 
 
 def _floor_report(prof, done):
     """The floor's counts and tool names (D-065: no finding text); 1 when a check did not run."""
-    print(f"{prof.name} at {done.sha[:12]}: {len(done.unread)} unread (symlinks, submodules, unsafe names, "
+    say(f"{prof.name} at {done.sha[:12]}: {len(done.unread)} unread (symlinks, submodules, unsafe names, "
           f"browser-saved pages)")
     for path, why in done.unread:
-        if why.startswith(floor.SAVED_PAGE):
-            print(f"  not scanned: {path} ({why}, T-071)")
+        if why.startswith((floor.SAVED_PAGE, floor.TOO_LARGE, floor.UNWRITABLE)):
+            say(f"  not scanned: {path} ({why}; the gate counts it, D-230)")
     for c in done.checks:
-        print(f"  {c.tool} {c.version}: {c.status}{' (' + c.reason + ')' if c.reason else ''}; "
+        say(f"  {c.tool} {c.version}: {c.status}{' (' + c.reason + ')' if c.reason else ''}; "
               f"{c.raw} reported, {len(c.findings)} stored")
         if c.databases:
-            print(f"    databases downloaded: {', '.join(f'{k} {v}' for k, v in c.databases.items())}")
+            say(f"    databases downloaded: {', '.join(f'{k} {v}' for k, v in c.databases.items())}")
         if c.left_out:
-            print(f"    left out, the profile's unbuilt_lockfiles (D-224): {', '.join(c.left_out)}")
+            say(f"    left out, the profile's unbuilt_lockfiles (D-224): {', '.join(c.left_out)}")
+        if c.silenced:
+            say(f"    told to be quiet by a comment on {c.silenced} line(s) of the tree (D-230)")
     closing = "statuses kept: a fork's are its workbench's (D-106)" if prof.fork else \
         f"fixed {done.fixed}, reopened {done.reopened} (D-114)"
-    print(f"  new findings: {done.new}; {closing}")
+    say(f"  new findings: {done.new}; {closing}")
     if done.unbuilt:
-        print(f"  accepted: {done.unbuilt} open finding(s) of an unbuilt lockfile (D-224)")
+        say(f"  accepted: {done.unbuilt} open finding(s) of an unbuilt lockfile (D-224)")
     if done.merged:
-        print(f"  merged: {done.merged} row(s) of an advisory stored again under a longer alias list (D-223)")
+        say(f"  merged: {done.merged} row(s) of an advisory stored again under a longer alias list (D-223)")
     not_run = [c.tool for c in done.checks if c.status in store.NOT_RUN]
     if not_run:
-        print(f"checks that did not run: {', '.join(not_run)} (the gate counts them, D-059)", file=sys.stderr)
+        say(f"checks that did not run: {', '.join(not_run)} (the gate counts them, D-059)", file=sys.stderr)
         return 1
     return 0
 
@@ -303,19 +321,35 @@ def _span(base, head):
 def _review_plan(prof, base, head, st, model):
     proto = review.prototype_of(prof)
     base_sha, head_sha = review.resolve_range(prof.repo, base, head)
-    calls, lockfiles, claims, unshown = review.plan_calls(prof.repo, base_sha, head_sha, prof, st.findings(prof.name),
-                                                          prototype=proto and proto[2])
+    calls, left = review.plan_calls(prof.repo, base_sha, head_sha, prof, st.findings(prof.name),
+                                    prototype=proto and proto[2])
     system_prompt = review.load_pack(prof)[0]
-    print(f"{prof.name} {_span(base, head)}: {len(calls)} call(s); {len(lockfiles)} lockfile(s) left to the floor, "
-          f"{claims} claim file(s) left out, {len(unshown)} licence or standard file(s) not shown")
+    say(f"{prof.name} {_span(base, head)}: {len(calls)} call(s); {len(left.lockfiles)} lockfile(s) left to the floor, "
+        f"{left.claims} claim file(s) left out, {len(left.unshown)} licence or standard file(s) not shown")
+    if left.spikes or left.binaries:
+        say(f"  not reviewed: {left.spikes} file(s) under spikes/, {len(left.binaries)} binary file(s) (D-231)")
     if proto:
-        print(f"  prototype: {proto[2]}, read-only beside the copy (D-116)")
+        say(f"  prototype: {proto[2]}, read-only beside the copy (D-116)")
     for i, call in enumerate(calls, 1):
-        print(f"  call {i}: {len(call['files'])} file(s), diff {call['diff_bytes'] / 1000:.0f} KB, "
+        say(f"  call {i}: {len(call['files'])} file(s), diff {call['diff_bytes'] / 1000:.0f} KB, "
               f"{len(call['over'])} too large to show; prompt ~{review.prompt_tokens(call, system_prompt):,} tokens")
-    print(f"  prompts ~{sum(review.prompt_tokens(c, system_prompt) for c in calls):,} tokens; "
+    say(f"  prompts ~{sum(review.prompt_tokens(c, system_prompt) for c in calls):,} tokens; "
           + review.size_line(review.measured(st, model, kind="whole-tree" if base is None else "range"),
                              len(calls), model))
+
+
+def _without_diff(prompt):
+    """A prompt's lines with the lists of files, and `[the diff]` in place of the change itself."""
+    lines, diff = prompt.split("\n"), False
+    for line, after in zip(lines, [*lines[1:], ""]):
+        if line.startswith("<<DATA "):
+            diff = after.startswith("diff --git ")
+            if diff:
+                yield "[the diff]"
+        elif line.startswith("<<END "):
+            diff = False
+        elif not diff:
+            yield line
 
 
 def _span_of(args):
@@ -323,7 +357,7 @@ def _span_of(args):
     if args.whole:
         return None, args.pin
     if ".." not in args.spec:
-        print(f"fuguhiki: --range must be base..head, got {args.spec!r}", file=sys.stderr)
+        say(f"fuguhiki: --range must be base..head, got {args.spec!r}", file=sys.stderr)
         return None
     return tuple(args.spec.split("..", 1))
 
@@ -344,14 +378,14 @@ def _fuzz(args):
         names = fuzz.targets_of(prof, args.target)
         if args.plan:
             wait = f", a busy check waited out up to {args.wait_min} min" if args.wait_min else ""
-            print(f"{prof.name} at {args.pin or prof.pin}: {len(names)} target(s) ({', '.join(names)}), "
+            say(f"{prof.name} at {args.pin or prof.pin}: {len(names)} target(s) ({', '.join(names)}), "
                   f"{args.seconds} s each after one build; bench_kit's marker before each{wait}; no tokens")
             return 0
         if fuzz.MARKER is None:
-            print(f"  {fuzz.NO_BENCH_KIT} (D-227)")
+            say(f"  {fuzz.NO_BENCH_KIT} (D-227)")
         rows = fuzz.run(st, prof, args.seconds, args.target, pin=args.pin, wait_min=args.wait_min)
     except (store.StoreError, profile.ProfileError, fuzz.FuzzError, sandbox.SandboxError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     for row in rows:
         why = f" ({'; '.join(row['reasons'])})" if row["reasons"] else ""
@@ -360,16 +394,16 @@ def _fuzz(args):
         found = f"; finding {row['finding_id']}" if row.get("finding_id") else ""
         waited = f"; waited {row['waited_s'] // 60} min first" if row.get("waited_s") and \
             row["status"] != fuzz.STOPPED else ""
-        print(f"  {row['target']}: {row['status']}{why}{counts}{found}{waited}")
+        say(f"  {row['target']}: {row['status']}{why}{counts}{found}{waited}")
     fuzzed = sum(1 for r in rows if r.get("fuzzed"))
-    print(f"{prof.name} at {rows[0]['pin'][:12]}: {len(rows)} of {len(names)} target(s) reached, {fuzzed} fuzzed")
+    say(f"{prof.name} at {rows[0]['pin'][:12]}: {len(rows)} of {len(names)} target(s) reached, {fuzzed} fuzzed")
     return 0 if all(r["status"] == fuzz.OK for r in rows) and len(rows) == len(names) else 1
 
 
 def _withheld(st, prof, row, indent="    "):
     """A safeguard-stopped call's findings are not stored (D-037, D-193); how many and where to read them (T-121)."""
     if row.get("withheld"):
-        print(f"{indent}{row['withheld']} finding(s) in the output, not stored (D-037): "
+        say(f"{indent}{row['withheld']} finding(s) in the output, not stored (D-037): "
               f"{st.review_dir(prof.name) / row['raw']}")
 
 
@@ -377,7 +411,7 @@ def _follow_up(args):
     """`own review --follow-up RUN` (T-111, D-207): the calls that complete a run's unread files; counts, statuses and
     tokens out. With `--plan`, the files, their size, the prompt's instruction lines and the measured figure."""
     if args.packages:
-        print("fuguhiki: --packages takes --range, not --follow-up", file=sys.stderr)
+        say("fuguhiki: --packages takes --range, not --follow-up", file=sys.stderr)
         return 2
     try:
         st, prof = _profile_of(args)
@@ -386,40 +420,35 @@ def _follow_up(args):
             system_prompt = review.load_pack(prof)[0]
             first = rows[0]
             span = _span(None if first["whole"] else first["base"][:12], first["head"][:12])
-            print(f"{prof.name} run {args.follow_up} ({span}, {len(first['commits'])} commit(s), {first['model']}): "
+            say(f"{prof.name} run {args.follow_up} ({span}, {len(first['commits'])} commit(s), {first['model']}): "
                   f"{len(calls)} follow-up call(s)")
             for call in calls:
                 files = "; ".join(f"{path} {call['lines'][path]:,} lines" for path in call["skipped"])
                 floor_tokens = round(call["bytes"] / 1000 * review.TOKENS_PER_KB)
-                print(f"  call {call['part']}: {files}; {call['bytes'] / 1000:.0f} KB to read, ~{floor_tokens:,} "
+                say(f"  call {call['part']}: {files}; {call['bytes'] / 1000:.0f} KB to read, ~{floor_tokens:,} "
                       f"tokens once read; prompt ~{review.prompt_tokens(call, system_prompt):,} tokens")
-                inside = False   # the instruction lines, not the diff between the data markers
-                for line in call["prompt"].split("\n"):
-                    if line.startswith(("<<DATA ", "<<END ")):
-                        inside = line.startswith("<<DATA ")
-                        print("    | [the diff]" if inside else "", end="\n" if inside else "")
-                    elif not inside:
-                        print(f"    | {line}")
-            print("  " + review.size_line(review.measured(st, args.model, kind="follow-up"), len(calls),
+                for line in _without_diff(call["prompt"]):
+                    say(f"    | {line}")
+            say("  " + review.size_line(review.measured(st, args.model, kind="follow-up"), len(calls),
                                           args.model))
             return 0
         rows = review.follow_up(st, prof, args.follow_up, args.model, timeout=args.timeout)
     except (store.StoreError, profile.ProfileError, review.ReviewError, gitrange.GitError,
             sandbox.SandboxError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     total = None
     for row in rows:
         total = invoke.add_tokens(total, row.get("tokens"))
         counts = ", ".join(f"{k} {v}" for k, v in (row.get("findings") or {}).items() if v) or "no finding"
-        print(f"  follow-up of call {row['part']}/{row['parts']}: {row['status']} {row['verdict'] or '-'}; {counts}; "
+        say(f"  follow-up of call {row['part']}/{row['parts']}: {row['status']} {row['verdict'] or '-'}; {counts}; "
               f"{row.get('tool_calls', 0)} tool calls, {row.get('reads_outside', 0)} outside the copy; "
               f"{invoke.token_line(row.get('tokens'))}")
         _withheld(st, prof, row)
-    print(f"{prof.name} run {args.follow_up}: {len(rows)} follow-up call(s); {invoke.token_line(total)}")
+    say(f"{prof.name} run {args.follow_up}: {len(rows)} follow-up call(s); {invoke.token_line(total)}")
     not_ok = [r for r in rows if r["status"] != invoke.OK]
     if not_ok:
-        print(f"{len(not_ok)} follow-up call(s) not OK: the run's commits stay not OK in the gate (D-109, D-207)",
+        say(f"{len(not_ok)} follow-up call(s) not OK: the run's commits stay not OK in the gate (D-109, D-207)",
               file=sys.stderr)
         return 1
     return 0
@@ -429,7 +458,7 @@ def _entry_points(args):
     """`own review --entry-points` (T-113, D-208): one call over the profile's entry points at --pin; counts, status
     and tokens out. With `--plan`, the files, their size, the prompt and the measured figure; nothing is called."""
     if args.packages:
-        print("fuguhiki: --packages takes --range, not --entry-points", file=sys.stderr)
+        say("fuguhiki: --packages takes --range, not --entry-points", file=sys.stderr)
         return 2
     try:
         st, prof = _profile_of(args)
@@ -437,30 +466,30 @@ def _entry_points(args):
             head, call = review.entry_points_plan(prof, args.pin)
             system_prompt = review.load_pack(prof)[0]
             floor_tokens = round(call["bytes"] / 1000 * review.TOKENS_PER_KB)
-            print(f"{prof.name} entry points at {head[:12]}: 1 call, {len(call['files'])} file(s), "
+            say(f"{prof.name} entry points at {head[:12]}: 1 call, {len(call['files'])} file(s), "
                   f"{sum(call['lines'].values()):,} lines, {call['bytes'] / 1000:.0f} KB to read, ~{floor_tokens:,} "
                   f"tokens once read; prompt ~{review.prompt_tokens(call, system_prompt):,} tokens; covers no commit")
             for sink, sites in call["sinks"]:
-                print(f"  sink {sink['text']!r}{' under ' + sink['under'] if sink['under'] else ''}: "
+                say(f"  sink {sink['text']!r}{' under ' + sink['under'] if sink['under'] else ''}: "
                       f"{sum(map(len, sites.values())):,} call site(s) in {len(sites)} file(s)")
             if call["sinks"]:
-                print(f"  files beside the entry points: {len(call['files']) - len(prof.entry_points)}")
+                say(f"  files beside the entry points: {len(call['files']) - len(prof.entry_points)}")
             for line in call["prompt"].split("\n"):
-                print(f"    | {line}")
-            print("  " + review.size_line(review.measured(st, args.model, kind="entry-points"), 1, args.model))
+                say(f"    | {line}")
+            say("  " + review.size_line(review.measured(st, args.model, kind="entry-points"), 1, args.model))
             return 0
         row = review.run_entry_points(st, prof, args.pin, args.model, timeout=args.timeout)
     except (store.StoreError, profile.ProfileError, review.ReviewError, gitrange.GitError,
             sandbox.SandboxError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     counts = ", ".join(f"{k} {v}" for k, v in (row.get("findings") or {}).items() if v) or "no finding"
-    print(f"{prof.name} entry points at {row['head'][:12]}: {row['status']} {row['verdict'] or '-'}; {counts}; "
+    say(f"{prof.name} entry points at {row['head'][:12]}: {row['status']} {row['verdict'] or '-'}; {counts}; "
           f"{row.get('tool_calls', 0)} tool calls, {row.get('reads_outside', 0)} outside the copy; "
           f"{invoke.token_line(row.get('tokens'))}")
     _withheld(st, prof, row, indent="  ")
     if row["status"] != invoke.OK:
-        print(f"the entry-points call is {row['status']}: {'; '.join(row.get('reasons') or [])}", file=sys.stderr)
+        say(f"the entry-points call is {row['status']}: {'; '.join(row.get('reasons') or [])}", file=sys.stderr)
         return 1
     return 0
 
@@ -470,7 +499,7 @@ def _review(args):
     (D-065)."""
     if args.follow_up or args.entry_points:
         if not invoke.is_full_model_id(args.model):
-            print(f"fuguhiki: --model must be a full id such as claude-sonnet-5-5, not {args.model!r}",
+            say(f"fuguhiki: --model must be a full id such as claude-sonnet-5-5, not {args.model!r}",
                   file=sys.stderr)
             return 2
         return _follow_up(args) if args.follow_up else _entry_points(args)
@@ -479,7 +508,7 @@ def _review(args):
         return 2
     base, head = span
     if not invoke.is_full_model_id(args.model):
-        print(f"fuguhiki: --model must be a full id such as claude-sonnet-5-5, not {args.model!r}", file=sys.stderr)
+        say(f"fuguhiki: --model must be a full id such as claude-sonnet-5-5, not {args.model!r}", file=sys.stderr)
         return 2
     if args.packages:
         return _packages(args, base, head)
@@ -492,22 +521,22 @@ def _review(args):
         rows = review.run(st, prof, base, head, args.model, timeout=args.timeout)
     except (store.StoreError, profile.ProfileError, review.ReviewError, gitrange.GitError,
             sandbox.SandboxError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     total = None
     for row in rows:
         total = invoke.add_tokens(total, row.get("tokens"))
         counts = ", ".join(f"{k} {v}" for k, v in (row.get("findings") or {}).items() if v) or "no finding"
         answered = ", ".join(f"{k} {v}" for k, v in (row.get("hints") or {}).items() if v)
-        print(f"  call {row['part']}/{row['parts']}: {row['status']} {row['verdict'] or '-'}; {counts}; "
+        say(f"  call {row['part']}/{row['parts']}: {row['status']} {row['verdict'] or '-'}; {counts}; "
               f"{'hints: ' + answered + '; ' if answered else ''}"
               f"{row.get('tool_calls', 0)} tool calls, {row.get('reads_outside', 0)} outside the copy; "
               f"{invoke.token_line(row.get('tokens'))}")
         _withheld(st, prof, row)
-    print(f"{prof.name} {_span(base, head)}: {len(rows[0]['commits'])} commit(s); {invoke.token_line(total)}")
+    say(f"{prof.name} {_span(base, head)}: {len(rows[0]['commits'])} commit(s); {invoke.token_line(total)}")
     not_ok = [r for r in rows if r["status"] != invoke.OK]
     if not_ok:
-        print(f"{len(not_ok)} call(s) not OK: the gate counts `review` as not run until a later run covers these "
+        say(f"{len(not_ok)} call(s) not OK: the gate counts `review` as not run until a later run covers these "
               "commits (D-059, D-109)", file=sys.stderr)
         rc = 1
     return rc
@@ -515,9 +544,9 @@ def _review(args):
 
 def _reader_notes(notes, indent="  "):
     for note in notes[:5]:
-        print(f"{indent}{note}")
+        say(f"{indent}{note}")
     if len(notes) > 5:
-        print(f"{indent}... and {len(notes) - 5} more not read")
+        say(f"{indent}... and {len(notes) - 5} more not read")
 
 
 def _packages(args, base, head, claude="claude", wrap=None):
@@ -525,42 +554,45 @@ def _packages(args, base, head, claude="claude", wrap=None):
     ids out, never a package's name or a finding's text (D-065). 0 every package read and none flagged, 1 one flagged
     or not read, 2 could not run."""
     if base is None:
-        print("fuguhiki: --packages reads what a range adds; use --range, not --whole (D-195)", file=sys.stderr)
+        say("fuguhiki: --packages reads what a range adds; use --range, not --whole (D-195)", file=sys.stderr)
         return 2
     try:
         st, prof = _profile_of(args)
         if args.plan:
             todo, skipped, notes = reader.plan(st, prof, base, head)
             by = collections.Counter(p.registry for p in todo)
-            print(f"{prof.name} {_span(base, head)}: {len(todo)} package(s) to read, one call each "
+            say(f"{prof.name} {_span(base, head)}: {len(todo)} package(s) to read, one call each "
                   f"({', '.join(f'{r} {n}' for r, n in sorted(by.items())) or 'none'}); {skipped} read before; "
                   f"{len(notes)} not read")
             _reader_notes(notes)
             m = review.measured(st, args.model, log=reader.LOG)
-            print("  " + (review.size_line(m, len(todo), args.model) if m else
+            say("  " + (review.size_line(m, len(todo), args.model) if m else
                           f"no logged reader call of {args.model}: the size is unknown until one is logged (D-191)"))
             return 0
         rows, skipped, notes = reader.run(st, prof, base, head, args.model, timeout=args.timeout, claude=claude,
                                           **({"wrap": wrap} if wrap else {}))
     except (store.StoreError, profile.ProfileError, reader.ReaderError, review.ReviewError, gitrange.GitError,
             sandbox.SandboxError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     total = None
     for row in rows:
         total = invoke.add_tokens(total, row.get("tokens"))
         if row["status"] == reader.NOT_READ:
-            print(f"  package {row['part']}/{row['parts']} {row['registry']}: NOT READ ({row['why']})")
+            say(f"  package {row['part']}/{row['parts']} {row['registry']}: NOT READ ({row['why']})")
             continue
         stop = " (stop, D-193)" if row["stop"] else ""
         flag = f"; FLAGGED{stop}, finding {row['finding_id']}" if row["flagged"] else ""
-        print(f"  package {row['part']}/{row['parts']} {row['registry']}: {row['status']} {row['verdict']}{flag}; "
-              f"{row['files']} file(s), {row['refused']} refused; {row['tool_calls']} tool calls, "
+        say(f"  package {row['part']}/{row['parts']} {row['registry']}: {row['status']} {row['verdict']}{flag}; "
+              f"{row['files']} file(s), {row['refused']} refused, {row['others']} other file(s) of the version not "
+              f"read; {row['tool_calls']} tool calls, "
               f"{row['reads_outside']} outside the copy; {invoke.token_line(row.get('tokens'))}")
+        for reason in row["reasons"]:
+            say(f"    {reason}")
     _reader_notes(notes)
     flagged = sum(1 for r in rows if r["flagged"])
     unread = [r for r in rows if r["status"] != invoke.OK and not r["flagged"]]
-    print(f"{prof.name} {_span(base, head)}: {len(rows)} package(s), {flagged} flagged, {len(unread)} not read or not "
+    say(f"{prof.name} {_span(base, head)}: {len(rows)} package(s), {flagged} flagged, {len(unread)} not read or not "
           f"OK, {skipped} read before; {invoke.token_line(total)}")
     return 1 if flagged or unread else 0
 
@@ -575,37 +607,37 @@ def _fast(args):
             return _fast_stats(st, args.days)
         if args.action == "accept":
             if bool(args.package) == bool(args.secret) or not args.reason:
-                print("fuguhiki: `own fast accept` needs one of --package or --secret, and --reason", file=sys.stderr)
+                say("fuguhiki: `own fast accept` needs one of --package or --secret, and --reason", file=sys.stderr)
                 return 2
             if args.package:
                 st.accept_fast("package", args.package, args.reason)
-                print(f"fast: package {args.package} accepted")
+                say(f"fast: package {args.package} accepted")
                 return 0
             repo_key, hits = fast.staged_secrets(args.repo)
             values = sorted({h.value for h in hits if h.key == args.secret})
             if not values:
-                print(f"fast: could not accept: nothing staged in {args.repo} matches {args.secret}; a secret is "
+                say(f"fast: could not accept: nothing staged in {args.repo} matches {args.secret}; a secret is "
                       "accepted with its file staged, in its own repo (D-165)", file=sys.stderr)
                 return 2
             for value in values:
                 st.accept_fast("secret", args.secret, args.reason, repo=repo_key, value=value)
-            print(f"fast: secret {args.secret} accepted in this repo, {len(values)} staged value(s)")
+            say(f"fast: secret {args.secret} accepted in this repo, {len(values)} staged value(s)")
             return 0
         if args.fetch_datadog:
             source = fast.fetch_datadog(st.root.parent / "cache" / "datadog")
-            print(f"fast: Datadog dataset at {source['commit'][:12]}: " + ", ".join(
+            say(f"fast: Datadog dataset at {source['commit'][:12]}: " + ", ".join(
                 f"{d} {f['names']} names" for d, f in source["files"].items()))
             return 0
         if args.fetch_lists or args.refresh:
             source = fast.fetch_lists(st.root.parent / "cache" / "names")
-            print(f"fast: top names fetched {source['fetched']}: PyPI {source[fast.PYPI]['names']} (list of "
+            say(f"fast: top names fetched {source['fetched']}: PyPI {source[fast.PYPI]['names']} (list of "
                   f"{source[fast.PYPI]['last_update']}), npm {source[fast.NPM]['names']}")
         if args.refresh:   # D-170: every list the pass reads, by hand
             source = fast.fetch_datadog(st.root.parent / "cache" / "datadog")
-            print(f"fast: Datadog dataset at {source['commit'][:12]}: " + ", ".join(
+            say(f"fast: Datadog dataset at {source['commit'][:12]}: " + ", ".join(
                 f"{d} {f['names']} names" for d, f in source["files"].items()))
             dates = fast.fetch_osv(st.root.parent / "cache" / "osv")
-            print("fast: OSV databases: " + ", ".join(f"{e} {d}" for e, d in sorted(dates.items())))
+            say("fast: OSV databases: " + ", ".join(f"{e} {d}" for e, d in sorted(dates.items())))
         if args.fetch_lists or args.refresh:
             return 0
         started = time.monotonic()
@@ -622,23 +654,23 @@ def _fast(args):
             if len(cache) != known:
                 st.save_fast_cache(cache)
     except (store.StoreError, fast.FastError, gitrange.GitError) as exc:
-        print(f"fast: could not run: {exc}", file=sys.stderr)
+        say(f"fast: could not run: {exc}", file=sys.stderr)
         if started is not None:
             _log_fast(st, {"repo": str(pathlib.Path(args.repo).resolve()), "exit": 2,
                            "seconds": round(time.monotonic() - started, 3), "error": fast.error_kind(str(exc))})
         return 2
     for hit in result.hits:
         state = f"accepted ({hit.accepted})" if hit.accepted else "BLOCKS" if hit.blocks else "note"
-        print(f"fast: {state}: {hit.text}  [{hit.key}]", file=sys.stderr if hit.blocks and not hit.accepted else
+        say(f"fast: {state}: {hit.text}  [{hit.key}]", file=sys.stderr if hit.blocks and not hit.accepted else
               sys.stdout)
     for note in result.notes:
-        print(f"fast: note: {note}")
+        say(f"fast: note: {note}")
     times = ", ".join(f"{k} {v:.2f}" for k, v in result.times.items())
     blocked = result.blocked
-    print(f"fast: {'blocked by ' + str(len(blocked)) + ' hit(s)' if blocked else 'pass'} in "
+    say(f"fast: {'blocked by ' + str(len(blocked)) + ' hit(s)' if blocked else 'pass'} in "
           f"{sum(result.times.values()):.2f} s ({times}; {result.lookups} registry lookup(s))")
     if blocked:
-        print("fast: after a look, `own fast accept --package|--secret KEY --reason TEXT` lets a hit pass (D-126)",
+        say("fast: after a look, `own fast accept --package|--secret KEY --reason TEXT` lets a hit pass (D-126)",
               file=sys.stderr)
     code = 1 if blocked else 0
     _log_fast(st, {"repo": result.repo, "exit": code, "seconds": round(time.monotonic() - started, 3),
@@ -652,7 +684,7 @@ def _log_fast(st, row):
     try:
         st.log_fast({"when": store._now(), **row})
     except OSError as exc:
-        print(f"fast: note: the run log was not written: {exc}", file=sys.stderr)
+        say(f"fast: note: the run log was not written: {exc}", file=sys.stderr)
 
 
 def _quantile(values, q):
@@ -667,19 +699,19 @@ def _fast_stats(st, days):
         "%Y-%m-%dT%H:%M:%SZ")
     rows = st.fast_runs(since)
     if not rows:
-        print(f"fast: no pass logged in the last {days} day(s)")
+        say(f"fast: no pass logged in the last {days} day(s)")
         return 0
     by_repo = collections.defaultdict(list)
     for row in rows:
         by_repo[row["repo"]].append(row)
-    print(f"fast: the last {days} day(s), {len(by_repo)} repo(s)")
-    print(f"{'repo':<32} {'runs':>5} {'blocked':>7} {'accepted':>8} {'exit 2':>6} {'p50 s':>6} {'p95 s':>6}  "
+    say(f"fast: the last {days} day(s), {len(by_repo)} repo(s)")
+    say(f"{'repo':<32} {'runs':>5} {'blocked':>7} {'accepted':>8} {'exit 2':>6} {'p50 s':>6} {'p95 s':>6}  "
           "exit 2 by kind")
     for name, group in sorted(by_repo.items(), key=lambda kv: (-len(kv[1]), kv[0])) + [("all", rows)]:
         kinds = collections.Counter(r.get("error", "other") for r in group if r["exit"] == 2)
         seconds = [r["seconds"] for r in group]
         label = name if name == "all" else pathlib.Path(name).name
-        print(f"{label[:32]:<32} {len(group):>5} {sum(1 for r in group if r['exit'] == 1):>7} "
+        say(f"{label[:32]:<32} {len(group):>5} {sum(1 for r in group if r['exit'] == 1):>7} "
               f"{sum(r.get('accepted', 0) for r in group):>8} {sum(kinds.values()):>6} "
               f"{_quantile(seconds, 0.5):>6.2f} {_quantile(seconds, 0.95):>6.2f}  "
               + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())))
@@ -690,18 +722,18 @@ def _stamp(args):
     """`own gate`, `own stamp`, `own stamp verify`: 0 passes, 1 does not (each reason printed), 2 a usage error."""
     verifying = args.own_command == "stamp" and args.action == "verify"
     if verifying and not args.repo or not verifying and not args.profile:
-        print("fuguhiki: `own stamp verify` needs --repo; `own gate` and `own stamp` need --profile", file=sys.stderr)
+        say("fuguhiki: `own stamp verify` needs --repo; `own gate` and `own stamp` need --profile", file=sys.stderr)
         return 2
     try:
         st = store.Store(args.store or store.default_root())
         if verifying:
             if not (pathlib.Path(args.repo) / ".git").exists():
-                print(f"fuguhiki: {args.repo} is not a git repository", file=sys.stderr)
+                say(f"fuguhiki: {args.repo} is not a git repository", file=sys.stderr)
                 return 2
             reasons = stamp.verify(st, args.repo)
             for reason in reasons:
-                print(f"stamp: {reason}", file=sys.stderr)
-            print(f"stamp: {'does not hold' if reasons else 'holds'} ({args.repo})")
+                say(f"stamp: {reason}", file=sys.stderr)
+            say(f"stamp: {'does not hold' if reasons else 'holds'} ({args.repo})")
             return 1 if reasons else 0
         prof = {p.name: p for p in st.profiles()}.get(args.profile)
         if prof is None:
@@ -709,16 +741,16 @@ def _stamp(args):
         if args.own_command == "gate":
             sha, unmet, _ = stamp.gate(st, prof, args.pin)
             for line in unmet:
-                print(f"gate: {line}", file=sys.stderr)
-            print(f"{prof.name} at {sha[:12]}: gate {'not met' if unmet else 'met'}")
+                say(f"gate: {line}", file=sys.stderr)
+            say(f"{prof.name} at {sha[:12]}: gate {'not met' if unmet else 'met'}")
             return 1 if unmet else 0
         print(stamp.make(st, prof, args.pin), end="")
         return 0
     except stamp.StampError as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 1
     except (store.StoreError, profile.ProfileError, review.ReviewError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
 
 
@@ -727,70 +759,70 @@ def _sweep(args, claude="claude", wrap=None):
     fit the budget. Counts, statuses and tokens out, never finding text (D-065). 0 all OK (a deferred range included),
     1 something to look at, 2 a usage error."""
     if args.review and not invoke.is_full_model_id(args.model or ""):
-        print(f"fuguhiki: --review needs --model with a full id such as claude-sonnet-5-5, not {args.model!r}",
+        say(f"fuguhiki: --review needs --model with a full id such as claude-sonnet-5-5, not {args.model!r}",
               file=sys.stderr)
         return 2
     try:
         st = store.Store(args.store or store.default_root())
         profiles = sweep.fleet(st)
     except (store.StoreError, profile.ProfileError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     unknown = sorted(set(args.retry) - {p.name for p in profiles})
     if not profiles or unknown:
         why = f"--retry names no fleet profile: {', '.join(unknown)}" if unknown else "no profile has sweep = true"
-        print(f"fuguhiki: {why}", file=sys.stderr)
+        say(f"fuguhiki: {why}", file=sys.stderr)
         return 2
-    print(f"sweep: {len(profiles)} profile(s), most exposed first: {', '.join(p.name for p in profiles)}")
+    say(f"sweep: {len(profiles)} profile(s), most exposed first: {', '.join(p.name for p in profiles)}")
     rc = 0
     for prof in profiles:
         try:
             rc = max(rc, _floor_report(prof, floor.sweep(st, prof, prof.pin)))
         except (store.StoreError, floor.FloorError) as exc:
-            print(f"{prof.name}: floor could not start: {exc}", file=sys.stderr)
+            say(f"{prof.name}: floor could not start: {exc}", file=sys.stderr)
             rc = 1
-    print("review plan:")
+    say("review plan:")
     items = []
     for prof in profiles:
         try:
             items.append(sweep.plan(st, prof, args.model))
         except (sweep.SweepError, review.ReviewError, gitrange.GitError) as exc:
-            print(f"  {prof.name}: cannot plan: {exc}", file=sys.stderr)
+            say(f"  {prof.name}: cannot plan: {exc}", file=sys.stderr)
             rc = 1
             continue
-        print(f"  {sweep.summary_line(items[-1])}")
+        say(f"  {sweep.summary_line(items[-1])}")
         item = items[-1]
         if item.uncovered and not item.note and item.base is not None:
             try:
                 todo, skipped, notes = reader.plan(st, prof, item.base, item.head)
             except (reader.ReaderError, review.ReviewError, gitrange.GitError) as exc:
-                print(f"  {prof.name}: cannot list the added packages: {exc}", file=sys.stderr)
+                say(f"  {prof.name}: cannot list the added packages: {exc}", file=sys.stderr)
                 rc = 1
                 continue
             if todo or notes:
-                print(f"    added packages: {len(todo)} to read, {skipped} read before, {len(notes)} not read "
+                say(f"    added packages: {len(todo)} to read, {skipped} read before, {len(notes)} not read "
                       f"(`own review --packages --range {item.base[:12]}..{item.head[:12]}`, D-195)")
     todo = [i for i in items if i.uncovered and not i.note]
     planned = sum(i.estimate for i in todo)
     later = "" if args.review else " (nothing called: --review --model ID runs it, on the owner's go)"
-    print(f"planned: ~{planned:,} tokens in over {sum(i.calls for i in todo)} call(s); budget {args.budget:,}{later}")
+    say(f"planned: ~{planned:,} tokens in over {sum(i.calls for i in todo)} call(s); budget {args.budget:,}{later}")
     if not args.review:
         return rc
     try:
         spent, results = sweep.review_part(st, items, args.model, args.budget, args.retry, args.timeout,
                                            claude=claude, **({"wrap": wrap} if wrap else {}))
     except (review.ReviewError, gitrange.GitError, sandbox.SandboxError, store.StoreError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     for item, outcome, rows in results:
         if outcome != "ran":
-            print(f"  {item.prof.name}: {outcome}", file=sys.stderr if outcome in sweep.NOT_OK else sys.stdout)
+            say(f"  {item.prof.name}: {outcome}", file=sys.stderr if outcome in sweep.NOT_OK else sys.stdout)
             continue
         statuses = ", ".join(f"{r['status']} {r['verdict'] or '-'}" for r in rows)
         found = sum(sum((r.get("findings") or {}).values()) for r in rows)
-        print(f"  {item.prof.name}: {len(rows)} call(s): {statuses}; {found} finding(s); "
+        say(f"  {item.prof.name}: {len(rows)} call(s): {statuses}; {found} finding(s); "
               f"{sum(sweep.tokens_in(r.get('tokens')) for r in rows):,} tokens in")
-    print(f"spent: {spent:,} of {args.budget:,} tokens in")
+    say(f"spent: {spent:,} of {args.budget:,} tokens in")
     return max(rc, 1 if sweep.failed(results) else 0)
 
 
@@ -814,7 +846,7 @@ def _own(args):
         st = store.Store(args.store or store.default_root())
         data = status.status(st)
     except (store.StoreError, profile.ProfileError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(data, indent=1))
@@ -822,11 +854,11 @@ def _own(args):
         for p in data["projects"]:
             opened = ", ".join(f"{k} {v}" for k, v in p["open"].items() if v) or "none open"
             answered = ", ".join(f"{k} {v}" for k, v in p["answers"].items() if v)
-            print(f"{p['name']}: {opened}; accepted {p['accepted']}; last sweep {p['last_sweep'] or 'never'}"
+            say(f"{p['name']}: {opened}; accepted {p['accepted']}; last sweep {p['last_sweep'] or 'never'}"
                   f"{'; answers ' + answered if answered else ''}{'; RELEASE BLOCKED' if p['release_blocked'] else ''}")
         answers = sum(sum(p["answers"].values()) for p in data["projects"])
         real = sum(p["answers"]["real"] for p in data["projects"])
-        print(f"answers from the projects (D-154): {real} real of {answers}")
+        say(f"answers from the projects (D-154): {real} real of {answers}")
     return 0
 
 
@@ -836,7 +868,7 @@ def _mark(args):
         st = store.Store(args.store or store.default_root())
         row = st.set_verdict(args.profile, args.fid, args.verdict, args.reason)
     except (store.StoreError, profile.ProfileError) as exc:
-        print(f"fuguhiki: {exc}", file=sys.stderr)
+        say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
-    print(f"{args.profile} {row['id']}: {row['verdict']}; status {row['status']}")
+    say(f"{args.profile} {row['id']}: {row['verdict']}; status {row['status']}")
     return 0

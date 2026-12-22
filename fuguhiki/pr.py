@@ -12,6 +12,7 @@ subject, its diff and the model's quotes of it stay in the report, written 0600 
 """
 import collections
 import hashlib
+import os
 import pathlib
 import subprocess
 import urllib.parse
@@ -23,6 +24,7 @@ HEAD_REF, TARGET_REF = "refs/fuguhiki/pr/head", "refs/fuguhiki/pr/target"
 TIMEOUT = 600
 CONFIG = ("-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.file.allow=always",
           "-c", "core.hooksPath=/dev/null", "-c", "transfer.fsckObjects=true", "-c", "core.fsmonitor=false")
+MAX_CALLS = 200
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 
 
@@ -37,9 +39,25 @@ def _git(cwd, *args):
     except subprocess.TimeoutExpired as exc:
         raise PrError(f"git {args[0]} timed out after {TIMEOUT}s") from exc
     if result.returncode != 0:
-        tail = result.stderr.decode(errors="backslashreplace").strip().splitlines()[-1:] or [""]
-        raise PrError(f"git {args[0]} exited {result.returncode}: {tail[0][:300]}")
+        raise PrError(f"git {args[0]} exited {result.returncode}; what it said is in {keep(cwd, result.stderr)}")
     return result.stdout.decode(errors="backslashreplace")
+
+
+def keep(cwd, said):
+    """Write git's message, which the other side may have worded, beside the mirrors for the owner (0600), and return its
+    path: a session reads the path, never the message (D-229)."""
+    cwd = pathlib.Path(cwd)
+    path = (cwd.parent if cwd.name.endswith(".git") else cwd) / "git-stderr.txt"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(said[:1 << 20])
+    return path
+
+
+def within(calls, limit, what="commit(s)"):
+    """Raise when a pull request asks for more than `limit` calls: its author chose how many commits it has (D-229)."""
+    if calls > limit:
+        raise PrError(f"the pull request has {calls:,} {what}, over --max-calls {limit:,}: raise it to read them all")
 
 
 def check_remote(remote):

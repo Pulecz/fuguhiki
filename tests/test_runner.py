@@ -149,7 +149,7 @@ class PerChunk(Base):
                         "unexamined": []}, "cost_usd": 0.02, "notices": [], "reasons": [], "billed_models": [MODEL]},
         ]
         (p / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        loaded = runner.load_results(self.out)
+        loaded = runner.load_results(self.out, PACK, MODEL)
         uv = report.merge(u, [], runner.combine(u, loaded["m"]))
         self.assertEqual(uv.verdict, report.FLAGGED)
         self.assertEqual(len(uv.findings), 1)
@@ -303,11 +303,11 @@ class Retries(Base):
         bad = write_stub(self.tmp, FAIL_STUB, name="claude_fail")
         units = [unit("a"), unit("b"), unit("c"), unit("d")]
         runner.run_units(units, PACK, MODEL, self.out, claude=bad, timeout=60)
-        self.assertEqual(runner.load_results(self.out), {})        # the quota's failures are not banked (D-088)
+        self.assertEqual(runner.load_results(self.out, PACK, MODEL), {})        # the quota's failures are not banked (D-088)
         r2 = runner.run_units(units, PACK, MODEL, self.out, claude=self.claude, timeout=60)
         self.assertFalse(r2.stopped)
         self.assertEqual(r2.reviewed, ["a", "b", "c", "d"])         # all reviewed again after the stop
-        results = runner.load_results(self.out)
+        results = runner.load_results(self.out, PACK, MODEL)
         self.assertEqual({u: [r["status"] for r in rows] for u, rows in results.items()},
                          {u: ["OK"] for u in "abcd"})
         self.assertEqual(runner.combine(units[0], results["a"]).status, invoke.OK)
@@ -331,7 +331,21 @@ class CrashTolerance(Base):
         p.write_text(good[0] + "\n" + good[1][:len(good[1]) // 2])
         r = runner.run_units([unit("a"), unit("b")], PACK, MODEL, self.out, claude=self.claude, timeout=60)
         self.assertEqual(r.reviewed, ["b"])            # a was banked, b (its truncated line) reviewed again
-        self.assertEqual(runner.load_results(self.out).keys(), {"a", "b"})
+        self.assertEqual(runner.load_results(self.out, PACK, MODEL).keys(), {"a", "b"})
+
+    def test_a_unit_with_a_chunk_never_reviewed_is_not_clean(self):
+        # D-229: chunk 0 was banked CLEAN before a crash; the resumed run stopped before chunk 1
+        u = unit("m", nchunks=2)
+        runner.run_units([unit("m")], PACK, MODEL, self.out, claude=self.claude, timeout=60)
+        rows = runner.load_results(self.out, PACK, MODEL)["m"]
+        outcome = runner.combine(u, rows)
+        self.assertEqual(outcome.answer["unexamined"], ["chunk 1 not reviewed (the run stopped before it)"])
+        self.assertEqual(report.merge(u, [], outcome).verdict, report.INCONCLUSIVE)
+
+    def test_rows_of_another_model_or_pack_do_not_answer(self):
+        runner.run_units([unit("a")], PACK, MODEL, self.out, claude=self.claude, timeout=60)
+        self.assertEqual(runner.load_results(self.out, PACK, "claude-other-model-1"), {})
+        self.assertEqual(runner.load_results(self.out, packs.load("pr"), MODEL), {})
 
     def test_corrupt_middle_line_raises(self):
         runner.run_units([unit("a"), unit("b")], PACK, MODEL, self.out, claude=self.claude, timeout=60)
@@ -339,7 +353,33 @@ class CrashTolerance(Base):
         good = self.lines()
         p.write_text("{garbage\n" + good[1] + "\n")     # corruption that is not the last line
         with self.assertRaises(json.JSONDecodeError):
-            runner.load_results(self.out)
+            runner.load_results(self.out, PACK, MODEL)
+
+
+class NamesTheAuthorChose(Base):
+    """D-229: file names are the commit's text; none of them makes a file that was not read look read elsewhere."""
+
+    def combined(self, own, other, entry):
+        chunks = [f"diff --git a/{p} b/{p}\n@@ -0,0 +1 @@\n+1\n" for p in (own, other) if p]
+        u = gitrange.Unit(commit="d", size=10, header="commit d\n", unread=[], chunks=chunks)
+        rows = [ok_row(0, "INCONCLUSIVE", [entry]), *(ok_row(i) for i in range(1, len(chunks)))]
+        return runner.combine(u, rows).answer["verdict"]
+
+    def test_a_decoy_in_another_part(self):
+        for entry in ("src/a.py", "a.py was not read", "`src/a.py`: only skimmed"):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.combined("src/a.py", "x/src/a.py", entry), report.INCONCLUSIVE)
+        self.assertEqual(self.combined("Makefile", "x/Makefile", "Makefile"), report.INCONCLUSIVE)
+        self.assertEqual(self.combined("src/b.py", "x/src/a.py", "src/a.py"), report.CLEAN)   # the other part's alone
+
+    def test_a_phrase_inside_a_file_name(self):
+        for own in ("src/part 2.js", "vendor/reviewed separately/x.js", "outside the diff/x.js"):
+            with self.subTest(own=own):
+                self.assertEqual(self.combined(own, "b.js", f"{own} was not read"), report.INCONCLUSIVE)
+        self.assertEqual(self.combined("outside the diff/x.js", None, "outside the diff/x.js"), report.INCONCLUSIVE)
+
+    def test_an_own_file_called_another_parts(self):
+        self.assertEqual(self.combined("a.py", "b.py", "a.py is in part 2, reviewed separately"), report.INCONCLUSIVE)
 
 
 if __name__ == "__main__":

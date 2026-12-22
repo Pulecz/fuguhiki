@@ -17,8 +17,11 @@ SC1007, SC2034 or SC2054, nor SC1087 in a POSIX sh script, D-161, D-206); deno l
 only the rules in DENO_SECURITY; eslint only the rules in ESLINT_RULES, plus a file it could not parse (LOW), run in
 the sandbox because its config is code (D-132, S14). The rest is counted, not stored.
 """
+import collections
+import contextlib
 import dataclasses
 import datetime
+import errno
 import json
 import os
 import pathlib
@@ -63,6 +66,7 @@ class Check:
     findings: list = dataclasses.field(default_factory=list)   # what goes into the store
     databases: dict = dataclasses.field(default_factory=dict)  # osv-scanner: ecosystem -> download date (UTC)
     left_out: list = dataclasses.field(default_factory=list)   # osv-scanner: the profile's unbuilt lockfiles (D-224)
+    silenced: int = 0           # lines on which the tree tells the tool to be quiet, and it is (D-230)
 
     def record(self):
         out = {"version": self.version, "status": self.status, "reason": self.reason, "raw": self.raw,
@@ -71,6 +75,8 @@ class Check:
             out["databases"] = self.databases
         if self.left_out:
             out["left_out"] = self.left_out
+        if self.silenced:
+            out["silenced"] = self.silenced
         return out
 
 
@@ -94,7 +100,8 @@ def safe_path(path):
 def saved_pages(paths):
     """The browser-saved pages among `paths`: `<name>.html` (or `.htm`) beside a `<name>_files/` directory, as "save
     page, complete" writes them. Returns {page: [the page and its files]}. A third party's page, not the project's
-    code: gitleaks and deno lint flagged its keys and scripts as the project's (T-071, journal 0079)."""
+    code: gitleaks and deno lint flagged its keys and scripts as the project's (T-071, journal 0079). The names alone
+    are no proof that a browser wrote them, so the sweep records each page and the gate does not pass one (D-230)."""
     paths = set(paths)
     pages = {}
     for path in paths:
@@ -105,21 +112,72 @@ def saved_pages(paths):
     return pages
 
 
+# What an export writes at the most (D-230): a small object can unpack to gigabytes, and one can stand under many names.
+# The largest own project holds 244 MB in 3,736 files, its largest file 35 MB (2026-12-22).
+FILE_BYTES, TREE_BYTES = 100_000_000, 2_000_000_000
+TOO_LARGE, UNWRITABLE = "too large", "cannot be written"
+# What the file system answers for a name it cannot hold; any other error is the machine's and stops the export.
+BAD_NAME = (errno.ENAMETOOLONG, errno.EINVAL, errno.EILSEQ, errno.EEXIST, errno.ENOTDIR, errno.EISDIR)
+
+
+def _write_blobs(repo, blobs, dest):
+    """Write (path, id, mode) blobs under `dest`, one at a time from one `git cat-file`. Returns the (path, why) of the
+    names the file system cannot hold."""
+    unread = []
+    with tempfile.TemporaryFile() as wanted, tempfile.TemporaryFile() as stderr:
+        wanted.write(b"".join(sha.encode() + b"\n" for _, sha, _ in blobs))
+        wanted.seek(0)
+        process = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"], env=gitrange.git_env(),
+                                   stdin=wanted, stdout=subprocess.PIPE, stderr=stderr)
+        try:
+            for path, _, mode in blobs:
+                header = process.stdout.readline().split()
+                if len(header) != 3:
+                    break
+                left, out = int(header[2]), None
+                try:
+                    (dest / path).parent.mkdir(parents=True, exist_ok=True)
+                    out = open(dest / path, "xb")
+                except OSError as exc:
+                    if exc.errno not in BAD_NAME:
+                        raise FloorError(f"the scratch copy: {exc.strerror}") from None
+                    unread.append((path, f"{UNWRITABLE}: {exc.strerror}"))
+                with out or contextlib.nullcontext():
+                    while left and (piece := process.stdout.read(min(left, 1 << 20))):
+                        left -= len(piece)
+                        if out:
+                            out.write(piece)
+                if left or process.stdout.read(1) != b"\n":
+                    break
+                if out and mode == "100755":
+                    (dest / path).chmod(0o755)
+            else:
+                if process.wait() == 0:
+                    return unread
+        finally:
+            process.stdout.close()
+            process.kill()      # the git this call started, by its own handle; no effect on one that has ended
+            process.wait()
+        stderr.seek(0)
+        raise FloorError(f"git cat-file: {stderr.read().decode(errors='replace').strip()[-200:] or 'cut short'}")
+
+
 def export_tree(repo, pin, dest, keep=None, leave_saved=False):
     """Write the tree at `pin` into `dest` from git objects (no checkout, no attributes). Returns the unread list:
-    (path, why) for symlinks, submodules and unsafe names. A path `keep` refuses is never written and not listed: the
-    reviewer's copy leaves the author's claims out this way (D-109). With `leave_saved`, a browser-saved page and its
-    files are not written either and the page is listed, SAVED_PAGE first in its why (T-071)."""
-    listing = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "--full-tree", pin],
+    (path, why) for symlinks, submodules, unsafe names and what is over the size caps. A path `keep` refuses is never
+    written and not listed: the reviewer's copy leaves the author's claims out this way (D-109). With `leave_saved`, a
+    browser-saved page and its files are not written either and the page is listed, SAVED_PAGE first in its why
+    (T-071)."""
+    listing = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-l", "-z", "--full-tree", pin],
                              env=gitrange.git_env(), capture_output=True, stdin=subprocess.DEVNULL)
     if listing.returncode != 0:
         raise FloorError(f"git ls-tree {pin}: {listing.stderr.decode(errors='replace').strip()[-200:]}")
-    unread, blobs = [], []
+    unread, blobs, total = [], [], 0
     for entry in listing.stdout.split(b"\0"):
         if not entry:
             continue
         meta, raw_path = entry.split(b"\t", 1)
-        mode, kind, sha = meta.decode().split()
+        mode, kind, sha, size = meta.decode().split()
         path = raw_path.decode(errors="surrogateescape")
         if keep is not None and not keep(path):
             continue
@@ -129,30 +187,17 @@ def export_tree(repo, pin, dest, keep=None, leave_saved=False):
             unread.append((path, "submodule"))
         elif mode == "120000":
             unread.append((path, "symlink"))
+        elif int(size) > FILE_BYTES or total + int(size) > TREE_BYTES:
+            unread.append((path, f"{TOO_LARGE}: {int(size) / 1e6:.0f} MB"))
         else:
+            total += int(size)
             blobs.append((path, sha, mode))
     if leave_saved:
         pages = saved_pages(path for path, _, _ in blobs)
         left = {q for files in pages.values() for q in files}
         blobs = [b for b in blobs if b[0] not in left]
         unread += [(page, f"{SAVED_PAGE}, {len(files)} file(s) not scanned") for page, files in sorted(pages.items())]
-    if blobs:
-        batch = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], env=gitrange.git_env(),
-                               input=b"".join(sha.encode() + b"\n" for _, sha, _ in blobs), capture_output=True)
-        if batch.returncode != 0:
-            raise FloorError(f"git cat-file: {batch.stderr.decode(errors='replace').strip()[-200:]}")
-        data, pos = batch.stdout, 0
-        for path, sha, mode in blobs:
-            header_end = data.index(b"\n", pos)
-            size = int(data[pos:header_end].split()[2])
-            body = data[header_end + 1:header_end + 1 + size]
-            pos = header_end + 1 + size + 1
-            target = dest / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(body)
-            if mode == "100755":
-                target.chmod(0o755)
-    return unread
+    return unread + (_write_blobs(repo, blobs, dest) if blobs else [])
 
 
 def _env(scratch):
@@ -170,14 +215,20 @@ def _run(argv, cwd, env):
     the returncode None too, so its check is recorded as failed and blocks the gate, never a crash that leaves an
     earlier sweep standing (C-7, journal 0051)."""
     try:
-        result = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=TIMEOUT,
-                                stdin=subprocess.DEVNULL)
+        result = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return None, "", f"timed out after {TIMEOUT}s"
     except OSError as exc:
         return None, "", f"cannot start {argv[0]}: {exc.strerror}"
-    tail = (result.stderr or "").strip().splitlines()[-1:] or [""]
-    return result.returncode, result.stdout, tail[0][:300]
+    tail = _text(result.stderr).strip().splitlines()[-1:] or [""]
+    return result.returncode, _text(result.stdout), tail[0][:300]
+
+
+def _text(raw):
+    """A tool's output as text. A byte that is not UTF-8 (a file name's) stays readable as Python's own names have it;
+    shellcheck writes such a byte as an encoded surrogate, which is turned back into the byte first (D-230)."""
+    raw = re.sub(rb"\xed([\xb2\xb3])([\x80-\xbf])", lambda m: bytes([m[1][0] - 0xB2 << 6 | m[2][0]]), raw)
+    return raw.decode("utf-8", errors="surrogateescape")
 
 
 def _json(text):
@@ -196,6 +247,16 @@ def _files(tree, test):
             if test(rel):
                 out.append(rel)
     return out
+
+
+def silenced(tree, files, directive):
+    """How many lines of `files` match `directive`, the comment that tells a tool to be quiet about code beside it. A
+    tool with no switch against it still obeys the comment, so its check says how often (D-230)."""
+    count = 0
+    for rel in files:
+        with contextlib.suppress(OSError), open(tree / rel, encoding="utf-8", errors="replace") as handle:
+            count += sum(1 for line in handle if directive.search(line))
+    return count
 
 
 def _finding(check, tool, severity, file, line):
@@ -252,7 +313,9 @@ def gitleaks_command(repo, scratch, report, *mode):
     """gitleaks over `repo` with the project unable to silence it (S13, journal 0048): a pinned default config beats
     its `.gitleaks.toml`, `--ignore-gitleaks-allow` its inline comments, and the scan runs from an empty directory with
     git pointed at the repo by GIT_DIR, since gitleaks reads `.gitleaksignore` from the scanned and the working
-    directory whatever `--gitleaks-ignore-path` says. Returns (argv, cwd, the GIT_ variables to add)."""
+    directory whatever `--gitleaks-ignore-path` says. Attributes are read from the empty tree: a `.gitattributes` line
+    such as `*.env -diff` made git print "Binary files differ" in place of the secret (D-232). Returns (argv, cwd, the
+    GIT_ variables to add)."""
     pinned = scratch / "gitleaks-pinned"
     empty = pinned / "empty"
     empty.mkdir(parents=True, exist_ok=True)
@@ -261,7 +324,7 @@ def gitleaks_command(repo, scratch, report, *mode):
     argv = [str(BIN / "gitleaks"), "git", *mode, "--redact", "--no-banner", "--config", str(pinned / "gitleaks.toml"),
             "--gitleaks-ignore-path", str(empty), "--ignore-gitleaks-allow", "--report-format", "json",
             "--report-path", str(report), str(empty)]
-    return argv, empty, {"GIT_DIR": git_dir, "GIT_WORK_TREE": top}
+    return argv, empty, {"GIT_DIR": git_dir, "GIT_WORK_TREE": top, "GIT_ATTR_SOURCE": gitrange.empty_tree(repo)}
 
 
 def in_saved_page(path, pages):
@@ -331,14 +394,14 @@ def declares_no_dependency(path):
     [tool.*] table that lists any. Anything else, a file that does not parse included, is False: the finding stays."""
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
-    project = data.get("project")
-    if not isinstance(project, dict):
+    project, tool = data.get("project"), data.get("tool", {})
+    if not isinstance(project, dict) or not isinstance(tool, dict) or not isinstance(project.get("dynamic", []), list):
         return False
     listed = [project.get("dependencies"), project.get("optional-dependencies"), data.get("dependency-groups")]
-    dynamic = {"dependencies", "optional-dependencies"} & set(project.get("dynamic") or [])
-    tools = [t for t in (data.get("tool") or {}).values() if isinstance(t, dict)]
+    dynamic = any(name in project.get("dynamic", []) for name in ("dependencies", "optional-dependencies"))
+    tools = [t for t in tool.values() if isinstance(t, dict)]
     return not any(listed) and not dynamic and not any("depend" in key or key == "group" for t in tools for key in t)
 
 
@@ -378,8 +441,12 @@ def run_osv(tree, scratch, env, cache, left_out=()):
         return check
     # No call analysis (D-212): Go's runs `go` outside the sandbox, which fetches modules and, under Arch's
     # GOTOOLCHAIN=auto, a toolchain a go.mod names; Rust's runs build scripts. The advisories found are the same.
+    # An empty config of ours: without one, an `osv-scanner.toml` beside a lockfile takes advisories out (D-230).
+    config = scratch / "osv-pinned.toml"
+    config.write_text("")
     argv = [str(BIN / "osv-scanner"), "scan", "source", "--offline-vulnerabilities", "--download-offline-databases",
-            "--no-resolve", "--no-call-analysis=go", "--no-call-analysis=rust", "--format", "json"]
+            "--config", str(config), "--no-resolve", "--no-call-analysis=go", "--no-call-analysis=rust",
+            "--format", "json"]
     for lock in lockfiles:
         argv += ["-L", str(tree / lock)]
     rc, out, err = _run(argv, scratch, dict(env, OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=str(cache)))
@@ -431,13 +498,14 @@ def _zizmor_input(rel):
 
 def run_zizmor(tree, scratch, env):
     """Every input zizmor reads (workflows, composite actions, Dependabot's config; `.gitignore` not honoured, since
-    the tree holds only what git tracks) with its widest persona (D-129, C-3: the default one hid 7 classes)."""
+    the tree holds only what git tracks) with its widest persona (D-129, C-3: the default one hid 7 classes). Neither
+    the tree's `zizmor.yml` nor its ignore comments count (D-230)."""
     check = Check("zizmor", pacman_version("zizmor"))
     if not _files(tree, lambda p: _zizmor_input(p) and not VENDORED.search(p)):
         check.status, check.reason = "nothing", "no workflow, action or Dependabot config"
         return check
-    rc, out, err = _run([str(BIN / "zizmor"), "--offline", "--persona", "auditor", "--collect", "all", "--format",
-                         "json", "."], tree, env)
+    rc, out, err = _run([str(BIN / "zizmor"), "--offline", "--no-config", "--no-ignores", "--persona", "auditor",
+                         "--collect", "all", "--format", "json", "."], tree, env)
     items = _json(out)
     if not isinstance(items, list):
         check.status, check.reason = "failed", f"exit {rc}: {err}"
@@ -546,19 +614,26 @@ def _is_shell(tree, rel):
         return False
 
 
+SHELLCHECK_QUIET = re.compile(r"#\s*shellcheck\s+(?:\S+\s+)*disable=")
+DENO_QUIET = re.compile(r"(?://|/\*)\s*deno-lint-ignore")
+
+
 def run_shellcheck(tree, scratch, env):
+    """shellcheck over every script. `--norc`: a `.shellcheckrc` in the tree, or above it in the temp directory, could
+    switch every rule off. `--`: a script named like an option is a script (D-230)."""
     check = Check("shellcheck", pacman_version("shellcheck"))
     files = _files(tree, lambda p: not VENDORED.search(p) and _is_shell(tree, p))
     if not files:
         check.status, check.reason = "nothing", "no shell script"
         return check
-    rc, out, err = _run([str(BIN / "shellcheck"), "-f", "json", *files], tree, env)
+    rc, out, err = _run([str(BIN / "shellcheck"), "--norc", "-f", "json", "--", *files], tree, env)
     comments = _json(out)
     if rc not in (0, 1) or not isinstance(comments, list):
         check.status, check.reason = "failed", f"exit {rc}: {err}"
         return check
     check.raw = len(comments)
     check.findings = parse_shellcheck(comments, tree)
+    check.silenced = silenced(tree, files, SHELLCHECK_QUIET)
     return check
 
 
@@ -580,7 +655,8 @@ def run_deno(tree, scratch, env, own=False):
     and nothing of the host to write. A fork's tree with a `deno.json` is still refused (D-086, and the fork's own
     D-008); an own project's is linted."""
     check = Check("deno lint", pacman_version("deno"))
-    if not _files(tree, lambda p: p.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")) and not VENDORED.search(p)):
+    files = _files(tree, lambda p: p.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")) and not VENDORED.search(p))
+    if not files:
         check.status, check.reason = "nothing", "no JS/TS file"
         return check
     configs = _files(tree, lambda p: os.path.basename(p) in DENO_REFUSE)
@@ -605,6 +681,7 @@ def run_deno(tree, scratch, env, own=False):
         return check
     check.raw = len(data.get("diagnostics", []))
     check.findings = parse_deno(data, sandbox.TREE)
+    check.silenced = silenced(tree, files, DENO_QUIET)
     return check
 
 
@@ -711,7 +788,8 @@ def sweep(st, prof, pin, run_floor=None):
                 st.set_status(prof.name, row["id"], "accepted", UNBUILT_REASON)
                 result.unbuilt += 1
         result.fixed = len(st.close_unreported(prof.name, ran_tools(checks), seen, sha))
-    st.mark_sweep(prof.name, pin=sha, checks={c.tool: c.record() for c in checks})
+    st.mark_sweep(prof.name, pin=sha, checks={c.tool: c.record() for c in checks},
+                  unread=collections.Counter(why.split(",")[0].split(":")[0] for _, why in unread))
     return result
 
 

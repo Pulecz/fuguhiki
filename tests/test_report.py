@@ -75,7 +75,7 @@ class Render(unittest.TestCase):
         md = report.render([report.merge(unit("c0ffee", unread=[none, new]), [], outcome("CLEAN"))], "uv", "A..B",
                            "claude-opus-5-5")
         self.assertIn("host check: no new URL hosts (3 URLs on added lines)", md)
-        self.assertIn("host check: new hosts evil'host", md)     # attacker text neutralised by safe()
+        self.assertIn("host check: new hosts `evil'host`", md)     # attacker text neutralised by safe()
 
     def test_first_pass_line_and_flagged_block(self):
         verdicts = [report.merge(unit("a1b2c3d4e5f6"), [FLAG], outcome("CLEAN")),
@@ -83,7 +83,7 @@ class Render(unittest.TestCase):
         md = report.render(verdicts, "uv", "A..B", "claude-opus-5-5")
         self.assertIn("**First pass:** fuguhiki", md)
         self.assertIn("claude-opus-5-5", md)
-        self.assertIn("### a1b2c3d4e5f6 - subject for a1b2c3d4e5f6", md)
+        self.assertIn("### a1b2c3d4e5f6 - `subject for a1b2c3d4e5f6`", md)
         self.assertIn("OPENAI_API_KEY", md)               # the flag's line is quoted
         self.assertIn("pending review", md)
         self.assertIn("1 clean, 1 flagged", md)           # the clean unit is counted, not detailed
@@ -101,8 +101,25 @@ class Render(unittest.TestCase):
 
     def test_advisory_hint_on_clean_unit_is_shown(self):
         md = report.render([report.merge(unit("c0ffee"), [HINT], outcome("CLEAN"))], "uv", "A..B", "claude-opus-5-5")
-        self.assertIn("### c0ffee - subject for c0ffee", md)  # CLEAN, but the advisory hint reaches the human
+        self.assertIn("### c0ffee - `subject for c0ffee`", md)  # CLEAN, but the advisory hint reaches the human
         self.assertIn("advisory", md)
+
+
+class Inert(unittest.TestCase):
+    def test_a_subject_or_a_field_with_markup_and_escapes(self):
+        """D-234: a link, an image, a tag or an escape sequence in a commit does nothing where the report is read."""
+        hostile = "![x](https://h.example/p.png) <img src=x>\x1b[2J\u202egnp"
+        uv = report.UnitVerdict("c0ffee", hostile, report.FLAGGED, [], [
+            {"category": hostile, "severity": "HIGH", "file": hostile, "evidence": hostile, "ships": "yes"}], [],
+            note=hostile)
+        md = report.render([uv], "uv", "A..B", "m")
+        self.assertNotIn("\x1b", md)
+        self.assertNotIn("\u202e", md)
+        for line in md.splitlines():
+            for i, piece in enumerate(line.split("`")):
+                if i % 2 == 0:
+                    self.assertNotIn("h.example", piece)
+        self.assertIn("(HIGH) [yes]", md)
 
 
 if __name__ == "__main__":

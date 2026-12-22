@@ -4,7 +4,7 @@ Per project: its exposure, its open findings by severity, the accepted and fixed
 findings it was sent (D-154), the last sweep and the last
 review, the checks that did not run (the reviewer's `review` among them, D-109), the newest stamp's commit and date
 (D-113), and whether the release gate blocks (D-059: an open HIGH or CRITICAL finding, or a check that did not run; the
-stamp's own gate is stricter, D-113). Counts and tool names only:
+stamp's own gate is stricter, D-113: it alone compares the sweep and the reviews with a commit). Counts and tool names only:
 no file, line or finding text leaves the store through this contract. `contract` is bumped on any change of shape.
 """
 from fuguhiki import __version__

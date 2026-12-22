@@ -11,6 +11,7 @@ The pins file is JSON, 0600 in a 0700 directory under the state dir; written who
 `os.replace`, so a crash leaves the old file or the new one.
 """
 import datetime
+import fcntl
 import json
 import os
 import pathlib
@@ -41,8 +42,7 @@ def resolve(repo, tag):
     except subprocess.TimeoutExpired as exc:
         raise PinError(f"git ls-remote {repo} timed out after {TIMEOUT}s") from exc
     if result.returncode != 0:
-        tail = result.stderr.decode(errors="backslashreplace").strip().splitlines()[-1:] or [""]
-        raise PinError(f"git ls-remote {repo} exited {result.returncode}: {tail[0][:300]}")
+        raise PinError(f"git ls-remote {repo} exited {result.returncode}")   # its message is the server's (D-229)
     refs = {}
     for line in result.stdout.decode().splitlines():
         sha, _, name = line.partition("\t")
@@ -53,16 +53,19 @@ def resolve(repo, tag):
 class Pins:
     def __init__(self, path):
         self.path = pathlib.Path(path)
-        self.pins = {}
+        self.pins = self._load()
         self.moved = []
-        if self.path.exists():
-            try:
-                doc = json.loads(self.path.read_text())
-            except (OSError, ValueError) as exc:
-                raise PinError(f"{self.path}: {exc}") from exc
-            if doc.get("schema") != SCHEMA or not isinstance(doc.get("pins"), dict):
-                raise PinError(f"{self.path}: not a schema {SCHEMA} pins file")
-            self.pins = doc["pins"]
+
+    def _load(self):
+        if not self.path.exists():
+            return {}
+        try:
+            doc = json.loads(self.path.read_text())
+        except (OSError, ValueError) as exc:
+            raise PinError(f"{self.path}: {exc}") from exc
+        if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or not isinstance(doc.get("pins"), dict):
+            raise PinError(f"{self.path}: not a schema {SCHEMA} pins file")
+        return doc["pins"]
 
     @staticmethod
     def key(repo, tag):
@@ -83,11 +86,22 @@ class Pins:
         return MOVED
 
     def save(self):
-        """Whole-file replace through a 0600 temp file of its own (`tempfile.mkstemp`), so two runs at once never
-        share one temp file; the later one's file wins, and a pin it did not know is recorded again on the next
-        look."""
+        """Whole-file replace through a 0600 temp file of its own (`tempfile.mkstemp`), under a lock and over the pins
+        the file holds by then (D-234): one that another run recorded since this one read the file stays, and where the
+        two saw different commits the tag moved between them, so it is added to `moved`."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.path.parent, 0o700)
+        with open(self.path.with_name(self.path.name + ".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for key, pin in self._load().items():
+                mine = self.pins.get(key)
+                if mine is not None and mine["commit"] != pin["commit"]:
+                    repo, _, tag = key.rpartition(" ")
+                    self.moved.append({"repo": repo, "tag": tag, "pinned": pin["commit"], "now": mine["commit"]})
+                self.pins[key] = pin
+            self._replace()
+
+    def _replace(self):
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".", suffix=".tmp")
         try:
             with os.fdopen(fd, "w") as out:

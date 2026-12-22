@@ -6,13 +6,13 @@
       "names": ["*.pth"],
       "blocking": ["^\\s*import[ \\t]"],
       "advisory": [".+"],
-      "blocking_filenames": ["sitecustomize.py", "usercustomize.py"],
+      "blocking_filenames": ["*.pth", "sitecustomize.py", "usercustomize.py"],
       "filenames": [".pth"]
     },
     "INSTALL": {
       "severity": "CRITICAL",
       "names": ["setup.py"],
-      "blocking": ["\\brequests\\.(?:get|post|put|request)\\s*\\(", "\\burllib[\\w.]*\\.(?:urlopen|urlretrieve)\\s*\\(",
+      "blocking": ["\\brequests\\.(?:get|post|put|request)\\s*\\(", "\\burllib[\\w.]{0,100}\\.(?:urlopen|urlretrieve)\\s*\\(",
                    "\\burl(?:open|retrieve)\\s*\\(", "\\bhttp\\.client\\.HTTPS?Connection\\b", "\\bsocket\\.socket\\s*\\(",
                    "\\bsocket\\.create_connection\\s*\\(",
                    "\\b(?:os\\.system|os\\.popen|subprocess\\.\\w+)\\s*\\([^\\n]*\\b(?:curl|wget|powershell|pip)\\b"],

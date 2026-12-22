@@ -17,11 +17,15 @@ import tempfile
 CHUNK_BYTES = 128_000
 UNIT_BYTES = 1_000_000
 
-# The `git show` shape S5 passed (D-038). `--cc` is not used: together with `--stat` it prints no patch at all.
+# The `git show` shape S5 passed (D-038). A merge is shown against git's own merge of its two parents (D-229): what the
+# merger did by hand, a target-branch fix left out included, which a combined diff never prints. git cannot do that for
+# three parents or more: those get the combined diff, and the unit says that it is not the whole story.
 SHOW_FLAGS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--no-mailmap", "--no-show-signature", "--no-notes", "-M",
-    "--format=fuller", "--stat", "--patch", "--diff-merges=dense-combined",
+    "--format=fuller", "--stat", "--patch",
 )
+REMERGE, COMBINED = "--diff-merges=remerge", "--diff-merges=dense-combined"
+OCTOPUS_NOTE = b"diff: warning: Skipping remerge-diff for octopus merges."
 
 # A section of the patch starts at one of these. Diff body lines start with ' ', '+', '-', '@' or '\\', git quotes
 # any path with a control character in it, and --format=fuller indents the message, so a line that starts with one
@@ -33,6 +37,7 @@ BINARY = "binary"
 OVER_CHUNK = "section over the chunk limit"
 HEADER_OVER_CHUNK = "header over the chunk limit"
 OVER_UNIT = "unit over the size cap"
+OCTOPUS = "merge of three or more branches: a file taken whole from one of them is not shown"
 
 
 class GitError(RuntimeError):
@@ -127,22 +132,30 @@ def empty_tree(repo):
     return _git(repo, "hash-object", "-t", "tree", "/dev/null").strip()
 
 
-def _show(repo, sha, tree, cap):
-    """git's bytes for one commit, at most cap + 1 of them: the reading stops there, whatever the commit's size."""
-    command = ["git", "-C", str(repo), "--no-pager", f"--attr-source={tree}", "show", *SHOW_FLAGS,
+def _show(repo, sha, tree, cap, merges=REMERGE):
+    """git's bytes for one commit, at most cap + 1 of them: the reading stops there, whatever the commit's size.
+
+    Showing a merge writes objects. They go into a directory of this call, so the audited repository is only read. git
+    exits 0 when it cannot write them and prints no patch, so an `error:` line fails the call as an exit code does."""
+    command = ["git", "-C", str(repo), "--no-pager", f"--attr-source={tree}", "show", *SHOW_FLAGS, merges,
                "--end-of-options", sha]
-    with tempfile.TemporaryFile() as stderr:  # a file, not a pipe: a chatty stderr cannot stall the stdout read
-        process = subprocess.Popen(command, env=git_env(), stdout=subprocess.PIPE, stderr=stderr)
+    objects = _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").rstrip("\n")
+    quoted = objects.replace("\\", "\\\\").replace('"', '\\"')   # git's own quoting: a path may hold a colon
+    with tempfile.TemporaryFile() as stderr, tempfile.TemporaryDirectory(prefix="fuguhiki-objects-") as own:
+        # stderr is a file, not a pipe: a chatty stderr cannot stall the stdout read
+        env = dict(git_env(), GIT_OBJECT_DIRECTORY=own, GIT_ALTERNATE_OBJECT_DIRECTORIES=f'"{quoted}"')
+        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=stderr)
         with process.stdout:
             data = process.stdout.read(cap + 1)
         if len(data) > cap:
             process.kill()  # the git this call started, by its own handle
             process.wait()
             return data
-        if process.wait() != 0:
-            stderr.seek(0)
-            tail = stderr.read().decode(errors="backslashreplace").strip().splitlines()[-1:] or [""]
-            raise GitError(f"git show {sha} exited {process.returncode}: {tail[0]}")
+        code = process.wait()
+        stderr.seek(0)
+        said = stderr.read().decode(errors="backslashreplace").strip().splitlines()
+        if code != 0 or any(line.startswith(("error:", "fatal:")) for line in said):
+            raise GitError(f"git show {sha} exited {code}: {(said or [''])[-1]}")
         return data
 
 
@@ -160,20 +173,88 @@ def split(data):
     return data[:starts[0]], [data[a:b] for a, b in zip(bounds, bounds[1:])]
 
 
-_URL_HOST = re.compile(rb"https?://([A-Za-z0-9.\-]+)", re.IGNORECASE)
+_ESCAPE = re.compile(rb"\\([0-7]{3}|.)", re.DOTALL)
+_ESCAPED = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r"}
+_QUOTED_A = re.compile(r'"(?:[^"\\]|\\.)*" b/')
+
+
+def unquote(path):
+    """A path as git prints it to the path itself: git puts one with a quote, a backslash, a control character or a
+    byte outside ASCII between double quotes, escaped as in C."""
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
+        return path
+
+    def plain(match):
+        code = match.group(1)
+        return bytes([int(code, 8) & 255]) if len(code) == 3 else _ESCAPED.get(code, code)
+
+    return _ESCAPE.sub(plain, path[1:-1].encode("utf-8", "backslashreplace")).decode(errors="backslashreplace")
+
+
+def header_path(line):
+    """The path a section's first line names, the new side of a rename; None when `line` starts no section. The three
+    forms are `diff --git a/P b/P`, `diff --cc P` and `diff --combined P`, each P quoted when it needs it (D-229)."""
+    for start in ("diff --cc ", "diff --combined "):
+        if line.startswith(start):
+            return unquote(line[len(start):])
+    if not line.startswith("diff --git "):
+        return None
+    sides = line[len("diff --git "):]
+    if sides.endswith('"') and ' "b/' in sides:      # a quote inside a quoted path is escaped, so the last one is it
+        return unquote(sides[sides.rindex(' "b/') + 1:])[2:]
+    quoted = _QUOTED_A.match(sides)
+    if quoted:
+        return sides[quoted.end():]
+    half = sides[2:2 + (len(sides) - 5) // 2]
+    if sides == f"a/{half} b/{half}":                # the same name twice: the name itself may hold " b/"
+        return half
+    return sides.split(" b/", 1)[-1]                 # a rename; its "rename to" line is what `patch` goes by
+
+
+def patch(text):
+    """(kind, path, text) for each thing a patch says: "file" once per section, "old" for the name a rename or copy
+    came from, "+" and "-" for each added and removed line. Header lines are read only before a section's first hunk
+    and body lines only after it, so a changed line that looks like `+++ b/other` is a changed line (D-229)."""
+    path, columns, named = None, 0, True
+    for line in text.split("\n"):
+        start = header_path(line)
+        if start is not None:
+            if not named:
+                yield "file", path, ""
+            path, columns, named = start, 0, False
+        elif path is None:
+            continue
+        elif line.startswith("@@"):
+            if not named:
+                yield "file", path, ""
+            named, columns = True, len(line) - len(line.lstrip("@")) - 1    # one column per parent
+        elif columns:
+            marks = line[:columns]
+            if "+" in marks:
+                yield "+", path, line[columns:]
+            elif "-" in marks:
+                yield "-", path, line[columns:]
+        elif line.startswith(("rename to ", "copy to ")):
+            path = unquote(line.split(" to ", 1)[1])
+        elif line.startswith(("rename from ", "copy from ")):
+            yield "old", unquote(line.split(" from ", 1)[1]), ""
+    if not named:
+        yield "file", path, ""
+
+
+# What stands before an @ is a user name, not the host: https://github.com@evil.example/ goes to evil.example.
+_URL_HOST = re.compile(r"https?://(?:[^\s/?#]*@)?([A-Za-z0-9.\-]+)", re.IGNORECASE)
 
 
 def host_scan(section):
     """(URLs on added lines, sorted hosts on added lines that no removed line names) for one diff section's bytes."""
-    added, removed, urls = set(), set(), 0
-    for line in section.split(b"\n"):
-        if line.startswith(b"+") and not line.startswith(b"+++"):
-            hosts = [h.lower() for h in _URL_HOST.findall(line)]
-            urls += len(hosts)
-            added.update(hosts)
-        elif line.startswith(b"-") and not line.startswith(b"---"):
-            removed.update(h.lower() for h in _URL_HOST.findall(line))
-    return urls, tuple(sorted(h.decode("ascii", "replace") for h in added - removed))
+    hosts, urls = {"+": set(), "-": set()}, 0
+    for kind, _, line in patch(section.decode("latin-1")):
+        if kind in hosts:
+            found = [h.lower() for h in _URL_HOST.findall(line)]
+            urls += len(found) if kind == "+" else 0
+            hosts[kind].update(found)
+    return urls, tuple(sorted(hosts["+"] - hosts["-"]))
 
 
 def _first_line(section):
@@ -190,7 +271,11 @@ def _text(data):
 
 def unit(repo, sha, chunk_bytes=CHUNK_BYTES, unit_bytes=UNIT_BYTES, tree=None):
     """One commit's material, chunked; what is not read is listed (principle 4)."""
-    data = _show(repo, sha, tree or empty_tree(repo), unit_bytes)
+    tree, partial = tree or empty_tree(repo), []
+    data = _show(repo, sha, tree, unit_bytes)
+    if data.rstrip(b"\n").endswith(b"\n" + OCTOPUS_NOTE):   # at column 0, where no commit message can put it
+        data = _show(repo, sha, tree, unit_bytes, COMBINED)
+        partial = [Unread(sha, OCTOPUS, 0)]
     if len(data) > unit_bytes:
         header, sections = split(data)
         # The header is kept for the report only when it ended before the cut; nothing of an oversize unit is reviewed.
@@ -201,7 +286,7 @@ def unit(repo, sha, chunk_bytes=CHUNK_BYTES, unit_bytes=UNIT_BYTES, tree=None):
     if budget <= 0:
         return Unit(sha, len(data), _text(header), [], [Unread(sha, HEADER_OVER_CHUNK, len(header))])
 
-    chunks, current, used, unread = [], [], 0, []
+    chunks, current, used, unread = [], [], 0, partial
     for section in sections:
         if len(section) > budget:
             urls, new_hosts = (0, ()) if _is_binary(section) else host_scan(section)

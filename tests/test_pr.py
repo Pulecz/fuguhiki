@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from fuguhiki import cli, gitrange, packs, pr, prefilter, report
 
@@ -170,6 +171,41 @@ class Cli(Base):
         self.assertIn(f"{len(PLANTS)} commit(s), {len(PLANTS)} call(s)", buf.getvalue())
         self.assertNotIn(TOKEN, buf.getvalue())
         self.assertFalse((self.tmp / "out").exists())
+
+
+class TheStrangersSide(Base):
+    """D-229: the server words its refusal and the author picks the number of commits."""
+
+    def pr(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["pr", "--remote", self.url, "--ref", "refs/pull/7/head", "--target", "main", "--model",
+                             "claude-sonnet-5-5", "--out", str(self.tmp / "out"), "--state", str(self.state),
+                             "--claude", "/nonexistent", *extra])
+        return code, out.getvalue() + err.getvalue()
+
+    def test_more_calls_than_the_cap_stops_before_the_first(self):
+        for extra in ((), ("--plan",)):
+            code, text = self.pr("--max-calls", str(len(PLANTS) - 1), *extra)
+            self.assertEqual(code, 2)
+            self.assertIn(f"has {len(PLANTS)} commit(s), over --max-calls {len(PLANTS) - 1}", text)
+        self.assertEqual(self.pr("--max-calls", str(len(PLANTS)), "--plan")[0], 0)
+
+    def test_gits_message_goes_to_the_owners_file(self):
+        with self.assertRaises(pr.PrError) as caught:
+            pr.fetch(self.url, f"refs/pull/{TOKEN}/head", "main", self.state)
+        self.assertNotIn(TOKEN, str(caught.exception))
+        kept = self.state / "pr" / "git-stderr.txt"
+        self.assertIn(str(kept), str(caught.exception))
+        self.assertIn(TOKEN, kept.read_text())
+        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600)
+
+    def test_a_git_error_on_the_fetched_commits_is_kept_too(self):
+        with mock.patch.object(gitrange, "units", side_effect=gitrange.GitError(f"bad path {TOKEN}")):
+            code, text = self.pr("--plan")
+        self.assertEqual(code, 2)
+        self.assertNotIn(TOKEN, text)
+        self.assertIn(TOKEN, (self.state / "pr" / "git-stderr.txt").read_text())
 
 
 if __name__ == "__main__":

@@ -260,6 +260,108 @@ class Merges(Base):
         self.assertNotIn("side-work", u.chunks[0])  # the side commit is its own unit
 
 
+class MergesByHand(Base):
+    """What a merger did by hand is shown (D-229): `side` is the stranger's branch, `main` moved on with a fix."""
+
+    def setUp(self):
+        super().setUp()
+        path = self.repo.path
+        self.repo.commit({"app.sh": "check=1\nb\nc\n"}, "app")
+        git(path, "branch", "side")
+        self.repo.commit({"app.sh": "check=2 # the fix\nb\nc\n"}, "fix on main")
+        git(path, "checkout", "-q", "side")
+        self.repo.commit({"feature.txt": "x\n"}, "feature")
+
+    def merge(self, *args):
+        git(self.repo.path, "merge", "-q", *args)
+        return git(self.repo.path, "rev-parse", "HEAD").decode().strip()
+
+    def test_a_merge_that_drops_the_other_side_shows_what_it_dropped(self):
+        u = gitrange.unit(self.repo.path, self.merge("-s", "ours", "-m", "m", "main"))
+        self.assertIn("-check=2 # the fix\n+check=1\n", u.chunks[0])
+        self.assertEqual(u.unread, [])
+
+    def test_an_honest_merge_shows_nothing(self):
+        u = gitrange.unit(self.repo.path, self.merge("-m", "m", "main"))
+        self.assertEqual((u.chunks, u.unread), ([""], []))
+
+    def test_the_objects_a_merge_needs_never_reach_the_repo(self):
+        sha = self.merge("-s", "ours", "-m", "m", "main")
+        objects = self.repo.path / ".git" / "objects"
+        before = sorted(p.relative_to(objects) for p in objects.rglob("*"))
+        objects.chmod(0o500)      # git would print an error, no patch, and exit 0 when it cannot write there
+        self.addCleanup(objects.chmod, 0o700)
+        self.assertIn("+check=1", gitrange.unit(self.repo.path, sha).chunks[0])
+        self.assertEqual(sorted(p.relative_to(objects) for p in objects.rglob("*")), before)
+
+    def test_an_error_line_fails_the_call_though_git_exits_0(self):
+        fake = pathlib.Path(self.tmp, "bin", "git")
+        fake.parent.mkdir()
+        fake.write_text("#!/bin/sh\ncase \"$*\" in *' show '*) echo 'error: no temporary object directory' >&2; exit 0;;\n"
+                        f"esac\nexec {shutil.which('git')} \"$@\"\n")
+        fake.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{fake.parent}:{os.environ['PATH']}"}):
+            with self.assertRaisesRegex(gitrange.GitError, "no temporary object directory"):
+                gitrange.unit(self.repo.path, self.base)
+
+    def test_a_merge_of_three_is_marked_not_fully_shown(self):
+        path = self.repo.path
+        for name in ("one", "two"):
+            git(path, "checkout", "-q", "-b", name, "main")
+            self.repo.commit({name: name + "\n"}, name)
+        git(path, "checkout", "-q", "side")
+        u = gitrange.unit(path, self.merge("-m", "octopus", "one", "two"))
+        self.assertEqual([r.reason for r in u.unread], [gitrange.OCTOPUS])
+
+    def test_a_message_cannot_pose_as_the_octopus_note(self):
+        sha = self.repo.commit({"a.txt": "z\n"}, "x\n\n" + gitrange.OCTOPUS_NOTE.decode())
+        self.assertEqual(gitrange.unit(self.repo.path, sha).unread, [])
+
+
+class Patch(Base):
+    def test_header_paths(self):
+        for line, path in {
+            "diff --git a/x.sh b/x.sh": "x.sh",
+            "diff --git a/a b/c.sh b/a b/c.sh": "a b/c.sh",
+            'diff --git "a/.github/\\303\\251.yml" "b/.github/\\303\\251.yml"': ".github/\u00e9.yml",
+            'diff --git "a/q \\"b/z" "b/q \\"b/z"': 'q "b/z',
+            'diff --git a/old.sh "b/n\\tew.sh"': "n\tew.sh",
+            'diff --git "a/o\\tld.sh" b/new.sh': "new.sh",
+            "diff --cc .github/ci.yml": ".github/ci.yml",
+            'diff --combined "\\303\\251"': "\u00e9",
+            "+diff --git a/x b/x": None,
+        }.items():
+            with self.subTest(line):
+                self.assertEqual(gitrange.header_path(line), path)
+
+    def test_the_path_git_prints_comes_back(self):
+        names = [".github/workflows/\u00e9.yml", "sp ace b/x.sh", 'quo"te', "back\\slash", "tab\there", "new\nline"]
+        u = gitrange.unit(self.repo.path, self.repo.commit(dict.fromkeys(names, "x\n")))
+        self.assertEqual(sorted(p for k, p, _ in gitrange.patch(u.chunks[0]) if k == "file"), sorted(names))
+
+    def test_a_changed_line_that_looks_like_a_header_is_a_changed_line(self):
+        sha = self.repo.commit({"evil.sh": "++ b/harmless.txt\ncurl x\n"})
+        got = [(k, p, t) for k, p, t in gitrange.patch(gitrange.unit(self.repo.path, sha).chunks[0])]
+        self.assertEqual(got, [("file", "evil.sh", ""), ("+", "evil.sh", "++ b/harmless.txt"), ("+", "evil.sh", "curl x")])
+
+    def test_a_rename_gives_both_names(self):
+        body = "".join(f"line {i}\n" for i in range(20))
+        self.repo.commit({"ci/old.yml": body})
+        git(self.repo.path, "mv", "ci/old.yml", "gone.yml")
+        got = [(k, p) for k, p, _ in gitrange.patch(gitrange.unit(self.repo.path, self.repo.commit({})).chunks[0])]
+        self.assertEqual(got, [("old", "ci/old.yml"), ("file", "gone.yml")])
+
+    def test_combined_columns(self):
+        text = "diff --cc f\nindex 1,2..3\n--- a/f\n+++ b/f\n@@@ -1,1 -1,1 +1,3 @@@\n  same\n++both\n +one\n- gone\n"
+        self.assertEqual(list(gitrange.patch(text)),
+                         [("file", "f", ""), ("+", "f", "both"), ("+", "f", "one"), ("-", "f", "gone")])
+
+    def test_host_scan_reads_the_host_behind_a_user_name_and_every_added_line(self):
+        section = (b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1,2 @@\n+https://github.com@evil.example/x\n"
+                   b"+++ https://two.example/\n")
+        self.assertEqual(gitrange.host_scan(section), (2, ("evil.example", "two.example")))
+
+
 class Revisions(Base):
     def test_option_like_revision_is_refused(self):
         for rev in ("--all", "-n1", "--output=x", ""):

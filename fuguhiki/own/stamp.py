@@ -16,7 +16,7 @@ import subprocess
 import tomllib
 
 from fuguhiki import __version__, gitrange
-from fuguhiki.own import profile, review, store
+from fuguhiki.own import floor, profile, review, store
 
 FORMAT = 1
 FILE = ".auditer-stamp"
@@ -47,6 +47,9 @@ def gate(st, prof, pin):
     not_run = sorted(t for t, c in sweep.get("checks", {}).items() if c.get("status") in store.NOT_RUN)
     if not_run:
         unmet.append(f"floor checks that did not run: {', '.join(not_run)}")
+    for why in (floor.SAVED_PAGE, floor.TOO_LARGE, floor.UNWRITABLE):     # left out by name or size alone (D-230)
+        if count := sweep.get("unread", {}).get(why):
+            unmet.append(f"{count} file(s) or page(s) of the tree not scanned: {why}")
     commits = review.covered(prof.repo, None, sha)
     reviewed = st.review_coverage(prof.name)
     coverage = st.review_coverage(prof.name, model=RELEASE_MODEL)
@@ -81,7 +84,9 @@ def _review_fact(st, name, sha, commits):
         return f"{commits} commits by range runs"
     run = [r for r in rows if r["run"] == rows[-1]["run"] and not r.get("follow_up")]   # a follow-up shows no diff
     shown = sum(r.get("files", 0) for r in run)
-    return f"{commits} commits, {shown} files shown, {run[0].get('not_shown', 0)} not shown, {run[0]['model']}"
+    unread = "".join(f", {n} {what}" for n, what in ((run[0].get("spikes", 0), "under spikes/ not reviewed"),
+                                                     (run[0].get("binaries", 0), "binary not reviewed")) if n)
+    return f"{commits} commits, {shown} files shown, {run[0].get('not_shown', 0)} not shown{unread}, {run[0]['model']}"
 
 
 def key_path(st):

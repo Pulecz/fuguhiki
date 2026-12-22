@@ -13,20 +13,22 @@ input is the same finding. Logs stay in the store beside it; a row per target go
 A SIGTERM or Ctrl-C stops the running command's group, writes a STOPPED row and removes the scratch copy (T-108,
 D-205). Runs by hand only (D-115, D-123).
 """
+import collections
 import contextlib
 import datetime
 import os
 import pathlib
 import re
 import secrets
-import shutil
 import signal
+import stat
+import sys
 import subprocess
 import tempfile
 import threading
 import time
 
-from fuguhiki import __version__, cleanup, gitrange, sandbox
+from fuguhiki import __version__, cleanup, gitrange, pkgtree, sandbox
 from fuguhiki.own import floor
 
 CARGO = "/usr/bin/cargo"
@@ -52,6 +54,10 @@ CAUSE = re.compile(r"panicked at |SUMMARY: |ERROR: libFuzzer: ")
 REPORT = re.compile(r"panicked at |==\d+==\s*ERROR: |SUMMARY: |ERROR: libFuzzer: ")
 STATS = {"inputs": re.compile(r"stat::number_of_executed_units:\s*(\d+)"),
          "per_second": re.compile(r"stat::average_exec_per_sec:\s*(\d+)")}
+REPRODUCER = re.compile(r"(crash|leak|oom|timeout)-[A-Za-z0-9_.-]{1,100}")
+REPRODUCER_MAX = 64 << 20   # libFuzzer's inputs are a megabyte at most unless a target raises it
+SOURCE_MAX = 16 << 20
+LOG_HALF = 16 << 20   # a log keeps its first and its last 16 MB: the report and the statistics come last (D-234)
 OK, CRASH, STOPPED, ERROR = "OK", "CRASH", "STOPPED", "ERROR"
 BUSY = 4   # bench_kit marker: a busy check holds the machine; 3 is a timed run, 5 a bench plan
 WAIT_STEP = 60   # seconds between asks while another project's busy check holds the machine (T-104)
@@ -108,12 +114,86 @@ def wait_free(marker, wait_min, sleep=time.sleep, clock=time.monotonic):
     return code, line, int(clock() - start)
 
 
+def _own_file(tree, rel, limit):
+    """The bytes of `rel` under `tree`, or None: the sandboxed code could write the tree, so a link anywhere in the
+    path, a path that leaves the tree, a device, a pipe and a file over `limit` are all refused (D-234)."""
+    parts = pkgtree.safe_path(rel)
+    if parts is None:
+        return None
+    try:
+        with _directory(tree, parts[:-1]) as parent:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = file.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
+@contextlib.contextmanager
+def _directory(tree, parts):
+    """An open directory under `tree`, reached one name at a time and through no link."""
+    fd = os.open(tree, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            down = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = down
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _reproducers(tree, target):
+    """The names libFuzzer gave its inputs under `fuzz/artifacts/<target>`, sorted; none when that is not a directory."""
+    try:
+        with _directory(tree, ("fuzz", "artifacts", target)) as fd:
+            return sorted(name for name in os.listdir(fd) if REPRODUCER.fullmatch(name))
+    except OSError:
+        return []
+
+
+def _pump(source, log, failed):
+    """Copy a command's output into its log: the first LOG_HALF bytes as they come, then only the last LOG_HALF of the
+    rest, so a target that prints without end fills neither the disk nor the memory (D-234). A log that cannot be
+    written goes into `failed`, and the output is still taken, so that the command ends."""
+    try:
+        _keep_ends(source, log)
+    except OSError as exc:
+        failed.append(exc)
+        while source.read1(1 << 16):
+            pass
+
+
+def _keep_ends(source, log):
+    room, tail, held, dropped = LOG_HALF, collections.deque(), 0, 0
+    while chunk := source.read1(1 << 16):
+        if room:
+            log.write(chunk[:room])
+            log.flush()
+            chunk, room = chunk[room:], max(0, room - len(chunk))
+        if chunk:
+            tail.append(chunk)
+            held += len(chunk)
+            while held - len(tail[0]) >= LOG_HALF:
+                dropped += len(tail[0])
+                held -= len(tail.popleft())
+    if dropped:
+        log.write(f"\n[{dropped:,} bytes left out by fuguhiki (D-234)]\n".encode())
+    log.writelines(tail)
+
+
 def _execute(argv, log_path, timeout):
     """Run `argv` with its output into `log_path` (0600); the exit code, or None when it ran past `timeout`."""
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as log:
-        process = subprocess.Popen(argv, cwd="/", stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
+    with os.fdopen(fd, "wb") as log:
+        process = subprocess.Popen(argv, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        failed = []
+        pump = threading.Thread(target=_pump, args=(process.stdout, log, failed), daemon=True)
+        pump.start()
         try:
             return process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -125,6 +205,11 @@ def _execute(argv, log_path, timeout):
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             raise
+        finally:
+            pump.join()   # the sandbox's own process namespace ends with it, so nothing holds the pipe open
+            process.stdout.close()
+            if failed and sys.exc_info()[0] is None:
+                raise FuzzError(f"{log_path}: {failed[0]}")
 
 
 def stats(text):
@@ -143,10 +228,10 @@ def to_finding(target, kind, log_text, tree, version, reproducer, pin):
     place = LOCATION.search(cause) or (LOCATION.search("\n".join(lines[start:])) if start is not None else None)
     file, quote = f"fuzz/fuzz_targets/{target}.rs", f"libFuzzer {kind} in fuzz target {target}"
     if place:
-        path = tree / place.group(1)
-        if path.is_file():
-            lines = path.read_text(errors="replace").splitlines()
-            number = int(place.group(2))
+        source = _own_file(tree, place.group(1), SOURCE_MAX)
+        if source is not None:
+            lines = source.decode(errors="replace").splitlines()
+            number = int(place.group(2)[:9])
             if 0 < number <= len(lines) and lines[number - 1].strip():
                 file, quote = place.group(1), lines[number - 1].strip()[:300]
     message = " ".join(cause.replace("/work/tree/", "").split())[:300]
@@ -238,7 +323,10 @@ def _prepare(prof, head, tree, cargo_home, out, run_id, execute):
         raise FuzzError(f"no fuzz/Cargo.toml at {head[:12]} (D-122)")
     if not (tree / "fuzz" / "Cargo.lock").is_file():
         raise FuzzError(f"no fuzz/Cargo.lock at {head[:12]}: the fetch is --locked (D-122)")
-    steps = (("fetch", [CARGO, "fetch", "--locked", "--manifest-path", "fuzz/Cargo.toml"], True, FETCH_TIMEOUT),
+    # The fetch has the network, so it runs nothing of the tree: started outside it, cargo reads no `.cargo/config.toml`
+    # there, whose `build.rustc` names a program to run (D-234).
+    steps = (("fetch", [CARGO, "fetch", "--locked", "--manifest-path", f"{sandbox.TREE}/fuzz/Cargo.toml"], True,
+              FETCH_TIMEOUT),
              ("build", [CARGO, "fuzz", "build"], False, BUILD_TIMEOUT))
     for step, command, network, timeout in steps:
         log_path = out / f"{run_id}-{step}.log"
@@ -256,8 +344,7 @@ def _fuzz_one(st, prof, target, seconds, tree, cargo_home, out, common, execute)
     text = log_path.read_text(errors="replace") if log_path.exists() else ""
     row = dict(common, target=target, when=_now(), seconds=round(time.monotonic() - started), exit=code,
                log=log_path.name, **stats(text))
-    found = sorted((tree / "fuzz" / "artifacts" / target).glob("*-*")) if code != 0 else []
-    found = [f for f in found if f.name.split("-", 1)[0] in KINDS]
+    found = _reproducers(tree, target) if code != 0 else []
     if code == 0:
         return dict(row, status=OK, reasons=[], fuzzed=True)
     # T-107, D-204: a target that stopped on its first input (libFuzzer runs the empty one first) fuzzed nothing,
@@ -268,16 +355,21 @@ def _fuzz_one(st, prof, target, seconds, tree, cargo_home, out, common, execute)
     if not found:
         return dict(row, status=ERROR,
                     reasons=["timed out" if code is None else f"exit {code} without a reproducer", *first_only])
+    first = found[0]
+    data = _own_file(tree, f"fuzz/artifacts/{target}/{first}", REPRODUCER_MAX)
+    if data is None:
+        return dict(row, status=ERROR, reasons=[f"exit {code}; the reproducer is not a plain file of at most "
+                                                f"{REPRODUCER_MAX >> 20} MB (D-234)", *first_only])
     keep = out / target
     keep.mkdir(mode=0o700, exist_ok=True)
-    first = found[0]
-    shutil.copyfile(first, keep / first.name)
-    (keep / first.name).chmod(0o600)
-    kind = first.name.split("-", 1)[0]
-    finding = st.record(prof.name, to_finding(target, kind, text, tree, common["tool_version"], first.name,
-                                              common["pin"]))
+    fd = os.open(keep / first, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as copy:
+        copy.write(data)
+    kind = first.split("-", 1)[0]
+    finding = st.record(prof.name, to_finding(target, kind, text, tree, common["tool_version"], first, common["pin"]),
+                        reopen=not prof.fork)
     return dict(row, status=CRASH, reasons=[f"{kind}: {len(found)} reproducer(s)", *first_only], kind=kind,
-                finding_id=finding["id"], reproducer=first.name)
+                finding_id=finding["id"], reproducer=first)
 
 
 def _log(st, prof, row):

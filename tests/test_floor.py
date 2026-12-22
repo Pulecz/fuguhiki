@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 from fuguhiki import gitrange
-from fuguhiki.own import floor, profile, status, store
+from fuguhiki.own import floor, profile, stamp, status, store
 
 TOOLS = ("gitleaks", "zizmor", "actionlint", "shellcheck", "deno", "eslint", "bwrap", "osv-scanner", "pacman")
 
@@ -385,9 +385,9 @@ class SweepRecord(Base):
         (st.root / "profiles" / "demo.toml").write_text(
             f'name = "demo"\nrepo = "{self.tmp}/demo"\nexposure = "local"\n')
         st.mark_sweep("demo", pin="abc", checks={"zizmor": {"status": "ran"}, "deno lint": {"status": "refused"}})
-        self.assertEqual(st.checks_not_run("demo"), ["deno lint"])
+        self.assertEqual(st.checks_not_run("demo"), ["deno lint", "review"])   # nor reviewed (D-231)
         project = status.status(st)["projects"][0]
-        self.assertEqual(project["checks_not_run"], ["deno lint"])
+        self.assertEqual(project["checks_not_run"], ["deno lint", "review"])
         self.assertTrue(project["release_blocked"])
         self.assertEqual(status.status(st)["contract"], 5)
 
@@ -548,6 +548,93 @@ class AliasesKeepTheFinding(Base):
         self.assertNotEqual(first, second)
 
 
+class Hostile(Base):
+    """A scanned tree cannot starve, crash or silence the floor (D-230)."""
+
+    def commit_raw(self, entries):
+        """A repo whose one commit holds {name bytes: content bytes}, names git takes and a file system may not."""
+        repo = self.tmp / "raw"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=gitrange.git_env())
+        lines = []
+        for name, content in entries.items():
+            sha = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=content, check=True,
+                                 capture_output=True, env=gitrange.git_env()).stdout.strip()
+            lines.append(b"100644 blob " + sha + b"\t" + name + b"\0")
+        tree = subprocess.run(["git", "-C", str(repo), "mktree", "-z"], input=b"".join(lines), check=True,
+                              capture_output=True, env=gitrange.git_env()).stdout.decode().strip()
+        done = subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree,
+                               "-m", "raw"], check=True, capture_output=True, env=gitrange.git_env())
+        return repo, done.stdout.decode().strip()
+
+    def export(self, repo, sha):
+        dest = self.tmp / "out"
+        dest.mkdir()
+        return floor.export_tree(repo, sha, dest), dest
+
+    def test_a_name_too_long_is_listed_and_the_rest_written(self):
+        long = b"n" * 300
+        (unread, dest) = self.export(*self.commit_raw({b"a.sh": b"a\n", long: b"lost\n", b"z.sh": b"z\n"}))
+        self.assertEqual([(p, why.split(":")[0]) for p, why in unread], [(long.decode(), floor.UNWRITABLE)])
+        self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()}, {"a.sh": b"a\n", "z.sh": b"z\n"})
+
+    def test_a_name_that_is_not_utf8_is_scanned_and_stored(self):
+        repo, sha = self.commit_raw({b"r\xe9.sh": b"#!/bin/sh\nrm -rf $1/*\n"})
+        st = store.Store(self.tmp / "store")
+        (st.root / "profiles" / "raw.toml").write_text(f'name = "raw"\nrepo = "{repo}"\nexposure = "local"\n')
+        done = floor.sweep(st, st.profiles()[0], sha)
+        self.assertEqual({c.tool: c.status for c in done.checks}["shellcheck"], "ran")
+        self.assertEqual({f["file"] for f in st.findings("raw")}, {"r\udce9.sh"})
+
+    def test_what_is_over_a_cap_is_listed_never_written(self):
+        repo, sha = self.commit_raw({b"a": b"x" * 40, b"b": b"y" * 61, b"c": b"z" * 40, b"d": b"w" * 40})
+        with mock.patch.object(floor, "FILE_BYTES", 60), mock.patch.object(floor, "TREE_BYTES", 100):
+            unread, dest = self.export(repo, sha)
+        self.assertEqual(unread, [("b", "too large: 0 MB"), ("d", "too large: 0 MB")])
+        self.assertEqual(sorted(p.name for p in dest.iterdir()), ["a", "c"])
+
+    def test_a_full_disk_is_the_machines_error_not_a_skipped_file(self):
+        repo, sha = self.commit_raw({b"a": b"x"})
+        with mock.patch("builtins.open", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaisesRegex(floor.FloorError, "No space left"):
+                floor._write_blobs(repo, [("a", gitrange.resolve(repo, sha), "100644")], self.tmp)
+
+    def test_an_object_git_cannot_give_stops_the_export(self):
+        repo, _ = self.commit_raw({b"a": b"x"})
+        with self.assertRaises(floor.FloorError):
+            floor._write_blobs(repo, [("a", "0" * 40, "100644")], self.tmp)
+
+    def test_osv_scanner_gets_an_empty_config_of_ours(self):
+        (self.tmp / "Cargo.lock").write_text("")
+        (self.tmp / "osv-scanner.toml").write_text('[[PackageOverrides]]\nignore = true\n')
+        seen = []
+        with mock.patch.object(floor, "_run", lambda argv, cwd, env: (seen.extend(argv), (0, '{"results": []}', ""))[1]):
+            floor.run_osv(self.tmp, self.tmp, floor._env(self.tmp), self.tmp / "cache")
+        config = pathlib.Path(seen[seen.index("--config") + 1])
+        self.assertEqual((config.name, config.read_text()), ("osv-pinned.toml", ""))
+
+    def test_the_gate_does_not_pass_a_page_or_file_left_out_by_name_or_size(self):
+        repo = make_repo(self.tmp)
+        add_saved_page(repo)
+        st = store.Store(self.tmp / "store")
+        (st.root / "profiles" / "demo.toml").write_text(f'name = "demo"\nrepo = "{repo}"\nexposure = "local"\n')
+        prof = st.profiles()[0]
+        floor.sweep(st, prof, "HEAD", run_floor=lambda *a, **k: (
+            gitrange.resolve(repo, "HEAD"), floor.export_tree(repo, "HEAD", self.tmp / "store", leave_saved=True), []))
+        self.assertEqual(st.sweep("demo")["unread"], {"symlink": 1, floor.SAVED_PAGE: 1})
+        self.assertIn("1 file(s) or page(s) of the tree not scanned: browser-saved page",
+                      stamp.gate(st, prof, "HEAD")[1])
+
+
+class Pyproject(Base):
+    def test_wrong_types_leave_the_finding_and_the_sweep_standing(self):   # D-232
+        for text in ("[project]\ndynamic = 5\n", "tool = 5\n[project]\nname = 'x'\n", "project = 5\n",
+                     "[project]\ndynamic = [[1]]\n", "x = " + "[" * 3000 + "]" * 3000):
+            (self.tmp / "pyproject.toml").write_text(text)
+            floor.declares_no_dependency(self.tmp / "pyproject.toml")
+        (self.tmp / "pyproject.toml").write_text("[project]\ndynamic = 5\n")
+        self.assertEqual(len(floor.missing_lockfiles(self.tmp)), 1)
+
+
 class UnbuiltLockfiles(Base):
     """D-224: a profile's `unbuilt_lockfiles` leaves those lockfiles and manifests out of the dependency scan only,
     names them in the check, and an open finding of one is accepted on the sweep, never closed as fixed."""
@@ -565,7 +652,8 @@ class UnbuiltLockfiles(Base):
             return 0, '{"results": []}', ""
         with mock.patch.object(floor, "_run", fake_run):
             check = floor.run_osv(self.tmp, self.tmp, floor._env(self.tmp), self.tmp / "cache", left_out=left_out)
-        return check, [a for a in seen.get("argv", []) if a.startswith(str(self.tmp))]
+        argv = seen.get("argv", [])
+        return check, [path for flag, path in zip(argv, argv[1:]) if flag == "-L"]
 
     def test_unbuilt_lockfiles_are_left_out_and_named(self):
         self.tree()
@@ -742,6 +830,23 @@ class Live(Base):
         self.assertEqual([(f["file"], f["lines"][0].split()[0]) for f in by["eslint"].findings],
                          [("web/app.js", "no-eval")])
         self.assertTrue(all(c.version not in ("", "unknown") for c in checks))
+
+    def test_the_tree_cannot_silence_a_scanner(self):   # D-230
+        repo = make_repo(self.tmp)
+        script = "#!/bin/sh\nrm -rf $1/*\n"
+        workflow = repo / ".github" / "workflows" / "ci.yml"
+        for name, text in {".shellcheckrc": "disable=all\n", "zizmor.yml": "rules:\n  template-injection:\n    disable: true\n",
+                           "--severity=error": script, "quiet.sh": "#!/bin/sh\n# shellcheck disable=SC2115,SC2086\nrm -rf $1/*\n",
+                           "quiet.ts": "// deno-lint-ignore-file\nexport const f = (x: string) => eval(x);\n"}.items():
+            (repo / name).write_text(text)
+        workflow.write_text(workflow.read_text().replace('title }}"', 'title }}" # zizmor: ignore[template-injection]'))
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "silence")
+        by = {c.tool: c for c in floor.run(repo, "HEAD", self.tmp / "cache", own=True)[2]}
+        self.assertIn("template-injection", repr(by["zizmor"].findings))
+        self.assertEqual({f["file"] for f in by["shellcheck"].findings}, {"scripts/run.sh", "--severity=error"})
+        self.assertEqual((by["shellcheck"].silenced, by["deno lint"].silenced), (1, 1))
+        self.assertEqual(by["shellcheck"].record()["silenced"], 1)
 
     def test_a_saved_page_is_not_scanned(self):
         repo = make_repo(self.tmp)

@@ -6,8 +6,10 @@ in the shape of a private repo's daily-report template, "Reviewer: pending revie
 import dataclasses
 import json
 import pathlib
+import re
 
 from fuguhiki import __version__, invoke
+from fuguhiki.terminal import shown
 
 FLAGGED, INCONCLUSIVE, CLEAN = "FLAGGED", "INCONCLUSIVE", "CLEAN"
 _RANK = {CLEAN: 0, INCONCLUSIVE: 1, FLAGGED: 2}
@@ -79,9 +81,18 @@ def safe(text, limit=200):
     """Untrusted text (a commit subject, an added line, a path, a model's evidence) made inert for the markdown draft
     (T-025 F6): one line, backticks neutralised, truncated. It can no longer open a heading, end a code span, or
     forge a line such as a "Reviewer:" verdict that the human adjudicator would read as the tool's own."""
-    flat = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
-    flat = flat.replace("`", "'")
+    flat = shown(" ".join(str(text).split())).replace("`", "'")   # an escape sequence is spelled out (D-234)
     return flat if len(flat) <= limit else flat[:limit] + "..."
+
+
+def span(text, limit=200):
+    """`safe` text in a code span: a link, an image or a tag in it stays text in a markdown viewer (D-234)."""
+    return f"`{safe(text, limit) or ' '}`"
+
+
+def _word(text):
+    """A field that holds one word of the schema; anything else the model put there is quoted as text."""
+    return str(text) if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", str(text)) else span(text, 40)
 
 
 def _quote_flags(uv):
@@ -90,13 +101,13 @@ def _quote_flags(uv):
         out.append(f"  - {f.category} ({f.severity}) [deterministic, {getattr(f, 'tier', 'advisory')}] "
                    f"`{safe(f.path)}`: `{safe(f.line)}`")
     for fd in uv.findings:
-        out.append(f"  - {safe(fd.get('category', '?'), 40)} ({safe(fd.get('severity', '?'), 20)}) "
-                   f"[{safe(fd.get('ships', 'unknown'), 20)}] `{safe(fd.get('file', '?'))}`: "
+        out.append(f"  - {_word(fd.get('category'))} ({_word(fd.get('severity'))}) "
+                   f"[{_word(fd.get('ships', 'unknown'))}] `{safe(fd.get('file', '?'))}`: "
                    f"`{safe(fd.get('evidence', ''))}`")
     for u in uv.unread:
         line = f"  - unread: `{safe(u.what)}` ({u.reason})"
         if getattr(u, "checked", False):   # T-043, D-090: the deterministic host scan of the unread section
-            hosts = ", ".join(safe(h, 80) for h in u.new_hosts)
+            hosts = ", ".join(span(h, 80) for h in u.new_hosts)
             line += (f"; host check: new hosts {hosts}" if hosts else
                      f"; host check: no new URL hosts ({u.urls} URLs on added lines)")
         out.append(line)
@@ -127,10 +138,10 @@ def render(verdicts, repo, spec, model):
         # hints and findings must reach the human even when the verdict stays CLEAN (D-056).
         if uv.verdict == CLEAN and not uv.flags and not uv.findings:
             continue
-        lines.append(f"### {uv.unit_id[:12]} - {safe(uv.subject, 120)}")
+        lines.append(f"### {uv.unit_id[:12]} - {span(uv.subject, 120)}")
         lines.append(f"- **Decision:** {uv.verdict}")
         if uv.note:
-            lines.append(f"- **Note:** {safe(uv.note, 300)}")
+            lines.append(f"- **Note:** {span(uv.note, 300)}")
         lines.append("- **Evidence:**")
         lines.extend(_quote_flags(uv) or ["  - (none quoted)"])
         lines.append("")

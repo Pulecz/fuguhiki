@@ -2,6 +2,6 @@
 # repo. Kept in the lab as docs/public/release-check; the sync writes it as .release-check (D-219, D-220).
 # Tab-separated: accept <class> <path> <count> <reason>: the hits of that class in that file, tree and history,
 # accepted at exactly <count>; one more, or one fewer, fails again. None of them is private data.
-accept	path	fuguhiki/sandbox.py	3	the sandbox's own home directories inside its bwrap namespace (HOME, BUILD_HOME, LINT_HOME), no person's (D-058)
+accept	path	fuguhiki/sandbox.py	6	the sandbox's own home directories inside its bwrap namespace (HOME, BUILD_HOME, LINT_HOME), no person's (D-058)
 accept	path	tests/test_review.py	1	a planted read of the sandbox's home (sandbox.HOME) outside the reviewed tree
 read-through	91719fde6aa1	2026-12-19

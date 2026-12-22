@@ -14,7 +14,7 @@
       "severity": "HIGH",
       "blocking": [],
       "advisory": ["pull_request_target", "\\bsecrets\\.", "GITHUB_TOKEN", "permissions:\\s*write-all",
-                   "contents:\\s*write", "\\buses:\\s*[^@\\s]+@(?![0-9a-f]{40}\\b)"],
+                   "contents:\\s*write", "\\buses:\\s*[^@\\s]{1,300}@(?![0-9a-f]{40}\\b)"],
       "blocking_filenames": [".github/workflows/", ".github/actions/", ".gitlab-ci.yml", ".forgejo/workflows/",
                              ".woodpecker/"]
     },
@@ -24,8 +24,8 @@
       "blocking": ["\"(?:pre|post)?install\"\\s*:", "\"prepare\"\\s*:"],
       "advisory": [],
       "blocking_filenames": ["build.rs", "setup.py", "setup.cfg", ".cargo/", "rust-toolchain", "rust-toolchain.toml",
-                             ".pre-commit-config.yaml", ".husky/", ".githooks/", "Makefile", "justfile",
-                             "standard.mk", "standard.just"]
+                             ".pre-commit-config.yaml", ".husky/", ".githooks/", "Makefile", "GNUmakefile",
+                             "justfile", ".justfile", "*.mk", "*.just", ".envrc", ".vscode/", ".devcontainer/"]
     },
     "DEPS": {
       "severity": "HIGH",
@@ -40,7 +40,7 @@
       "blocking": ["bypassPermissions", "dangerously-skip-permissions", "dangerouslySkipPermissions"],
       "advisory": ["\\bclaude\\b", "\\bcodex\\b", "\\bcopilot\\b", "\\bcursor\\b", "\\bagent\\b", "\\bLLM\\b",
                    "assistant", "system prompt"],
-      "blocking_filenames": [".claude/", "CLAUDE.md", "AGENTS.md", ".mcp.json", ".cursor/", ".cursorrules",
+      "blocking_filenames": [".claude/", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".mcp.json", ".cursor/", ".cursorrules",
                              ".github/copilot-instructions.md", "GEMINI.md"]
     },
     "WEAKEN": {

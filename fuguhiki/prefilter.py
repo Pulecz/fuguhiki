@@ -11,6 +11,8 @@ import fnmatch
 import posixpath
 import re
 
+from fuguhiki import gitrange
+
 BLOCKING, ADVISORY = "blocking", "advisory"
 
 
@@ -27,53 +29,59 @@ class Flag:
     tier: str = ADVISORY
 
 
-def _b_path(diff_git_line):
-    """The `b/<path>` side of a `diff --git a/x b/y` header, or None."""
-    parts = diff_git_line.split(" b/", 1)
-    return parts[1].strip() if len(parts) == 2 else None
-
-
 def added_lines(unit):
-    """(path, text) for every added line of the unit (lines starting with `+`, not the `+++` header), attributed to
-    the file whose diff section they fall in."""
-    out, path = [], None
-    for blob in [unit.header, *unit.chunks]:
-        for line in blob.split("\n"):
-            if line.startswith("diff --git "):
-                path = _b_path(line)
-            elif line.startswith("+++ b/"):
-                path = line[6:].strip()
-            elif line.startswith("+") and not line.startswith("+++"):
-                out.append((path, line[1:]))
-    return out
+    """(path, text) for every added line of the unit, attributed to the file whose diff section it falls in."""
+    return [(path, text) for blob in unit.chunks for kind, path, text in gitrange.patch(blob) if kind == "+"]
 
 
-def changed_files(unit):
-    """Every file path named by a `diff --git` header in the unit."""
-    files = []
-    for blob in [unit.header, *unit.chunks]:
-        for line in blob.split("\n"):
-            if line.startswith("diff --git "):
-                path = _b_path(line)
-                if path:
-                    files.append(path)
-    return files
+def changed_files(unit, kinds=("file",)):
+    """Every file path the unit's sections name; with "old" among `kinds`, the names that renames came from too."""
+    return [path for blob in unit.chunks for kind, path, _ in gitrange.patch(blob) if kind in kinds]
+
+
+_GAP = r"[^\n]*"
+
+
+class _Rule:
+    """One pattern of a pack. `curl[^\\n]*\\|\\s*sh` is matched as two patterns, the second from where the first ended: on
+    a line that repeats `curl` the single one starts over at each, and 100 KB of them take minutes (D-229)."""
+
+    def __init__(self, pattern, flags):
+        self.pattern = pattern
+        self.parts = [re.compile(part, flags) for part in pattern.split(_GAP)]
+
+    def search(self, line):
+        """(start, end) of the match, or None."""
+        start, end = None, 0
+        for part in self.parts:
+            m = part.search(line, end)
+            if m is None:
+                return None
+            start, end = m.start() if start is None else start, m.end()
+        return start, end
 
 
 def _compile(spec):
-    """(tier, compiled pattern) pairs for one category, blocking first; `case_sensitive` patterns keep their case."""
+    """(tier, rule) pairs for one category, blocking first; `case_sensitive` patterns keep their case."""
     exact = set(spec.get("case_sensitive", []))
-    out = []
-    for tier in (BLOCKING, ADVISORY):
-        for p in spec.get(tier, []):
-            out.append((tier, re.compile(p, 0 if p in exact else re.IGNORECASE)))
-    return out
+    return [(tier, _Rule(p, 0 if p in exact else re.IGNORECASE)) for tier in (BLOCKING, ADVISORY)
+            for p in spec.get(tier, [])]
+
+
+def _around(line, span):
+    """The part of a line to quote: its start, or for a match further on the text around that match."""
+    if span[1] <= 200:
+        return line.strip()[:200]
+    return "..." + line[max(0, span[0] - 60):span[0] + 140].strip()
 
 
 def _names_path(entry, path):
     """A `blocking_filenames` entry against a changed path, ignoring case: `dir/` matches that directory anywhere in
-    the path, anything else the file name (or a path ending in it, for an entry such as `.github/copilot-x.md`)."""
+    the path, `*.pth` every file of that ending, anything else the file name (or a path ending in it, for an entry such
+    as `.github/copilot-x.md`)."""
     entry, path = entry.lower(), path.lower()
+    if entry.startswith("*"):
+        return path.endswith(entry[1:])
     if entry.endswith("/"):
         return ("/" + path).find("/" + entry) >= 0
     return path == entry or path.endswith("/" + entry)
@@ -88,17 +96,22 @@ def _named(globs, path):
 
 def flags(pack, unit):
     """Every deterministic flag the pack raises on the unit, de-duplicated, order stable. A line that matches a
-    blocking pattern is recorded as blocking even if an advisory pattern also matches it."""
+    blocking pattern is recorded as blocking even if an advisory pattern also matches it, or matched another line whose
+    quoted part is the same (D-229)."""
     cats = pack.rules["categories"]
-    found, seen = [], set()
+    found, seen = [], {}
 
     def add(category, severity, path, line, pattern, tier):
         key = (category, path, line)
+        flag = Flag(category, severity, path or "?", line, pattern, tier)
         if key not in seen:
-            seen.add(key)
-            found.append(Flag(category, severity, path or "?", line, pattern, tier))
+            seen[key] = len(found)
+            found.append(flag)
+        elif tier == BLOCKING and found[seen[key]].tier != BLOCKING:
+            found[seen[key]] = flag
 
-    adds = added_lines(unit)
+    # Python, and what else reads these files, ends a line at a bare \r and at a few more characters than git does.
+    adds = [(path, line) for path, text in added_lines(unit) for line in text.splitlines() or [text]]
     for cat, spec in cats.items():
         compiled = _compile(spec)
         paths, names = spec.get("paths"), spec.get("names")
@@ -107,18 +120,20 @@ def flags(pack, unit):
                 continue
             if names and not _named(names, path):
                 continue
-            for tier, rx in compiled:
-                if rx.search(text):
-                    add(cat, spec["severity"], path, text.strip()[:200], rx.pattern, tier)
+            for tier, rule in compiled:
+                span = rule.search(text)
+                if span:
+                    add(cat, spec["severity"], path, _around(text, span), rule.pattern, tier)
                     break
     names = changed_files(unit)
     # Blocking filename rules (the pr pack, D-137): a stranger's change to CI, to what the owner's LLM sessions read or
     # load, or to what a build runs unread always needs the owner's eyes. Checked before the advisory ones, so the
     # same path is recorded as blocking. A section too large to read still names its path, and counts.
-    unread_names = [p for p in (_b_path(u.what) for u in unit.unread) if p]
+    unread_names = [p for p in (gitrange.header_path(u.what) for u in unit.unread) if p]
+    stopping = changed_files(unit, ("file", "old")) + unread_names   # a CI file renamed away is a change to CI
     for cat, spec in cats.items():
         for fn in spec.get("blocking_filenames", []):
-            for path in names + unread_names:
+            for path in stopping:
                 if _names_path(fn, path):
                     add(cat, spec["severity"], path, f"changed file: {path}", f"filename:{fn}", BLOCKING)
     # Filename rules are advisory: a watched name in a changed path is a hint, not a verdict (D-056; on the labelled
@@ -133,7 +148,7 @@ def flags(pack, unit):
     if "RESOLVER" in cats:
         for u in unit.unread:
             for host in getattr(u, "new_hosts", ()):
-                add("RESOLVER", cats["RESOLVER"]["severity"], _b_path(u.what) or u.what,
+                add("RESOLVER", cats["RESOLVER"]["severity"], gitrange.header_path(u.what) or u.what,
                     f"new URL host in an unread section: {host}", "unread:new-host", ADVISORY)
     # Structural rules: a changed .gitattributes or .mailmap can steer how the diff reads (S5, D-038); advisory.
     for key, spec in pack.rules.get("structural", {}).items():

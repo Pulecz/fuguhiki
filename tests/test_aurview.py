@@ -9,8 +9,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
-from fuguhiki import aurview, cli, gitrange
+from fuguhiki import aurview, cli, gitrange, pkgtree
 
 STUB = """\
 #!/usr/bin/env python
@@ -128,6 +129,29 @@ class AurView(unittest.TestCase):
         self.assertEqual(aurview.view_db({"HOME": "/h"}), pathlib.Path("/h/.local/share/aurutils/view"))
         with self.assertRaises(aurview.AurViewError):
             aurview.view_db({})
+
+\
+    def test_a_linked_pkgbuild_is_a_critical_finding(self):
+        """D-234: makepkg follows the link; the scanner was given the target's name as the whole file."""
+        repo = self.sync / "seen"
+        (repo / "PKGBUILD").rename(repo / "build.txt")
+        (repo / "PKGBUILD").symlink_to("build.txt")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "v3")
+        rec = self.records()["seen"]
+        self.assertEqual([f["id"] for f in rec["added"]], ["FUGUHIKI-UNSEEN", "DLE-001"])
+        self.assertEqual(rec["skipped"], ["PKGBUILD"])
+        self.assertIn("high+ DLE-001, FUGUHIKI-UNSEEN", "\n".join(aurview.summary([rec])))
+
+    def test_an_install_script_over_the_limit_is_one_too(self):
+        repo = self.sync / "fresh"
+        (repo / "x.install").write_text("#" * 100)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "v3")
+        with mock.patch.object(pkgtree, "BLOB_MAX", 99):
+            rec = self.records()["fresh"]
+        self.assertEqual(rec["added"][0]["id"], "FUGUHIKI-UNSEEN")
+        self.assertIn("over the size limit", rec["added"][0]["title"])
 
 
 if __name__ == "__main__":

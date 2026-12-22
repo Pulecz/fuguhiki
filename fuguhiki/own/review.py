@@ -14,6 +14,7 @@ import dataclasses
 import datetime
 import json
 import pathlib
+import posixpath
 import re
 import secrets
 import statistics
@@ -23,6 +24,7 @@ import time
 
 from fuguhiki import __version__, cleanup, gitrange, invoke, packs, sandbox
 from fuguhiki.own import floor, store
+from fuguhiki.terminal import shown
 
 TOOLS = "Read,Grep,Glob"
 PACK_DIR = packs.PACKS_DIR / "own"
@@ -31,12 +33,18 @@ PACK_DIR = packs.PACKS_DIR / "own"
 CAP_BYTES = 60_000
 # A range whose diff is larger than this is refused as a whole: review a shorter range.
 RANGE_BYTES = 10_000_000
+READ_LINES = 2000   # what one Read returns; a longer file is read in parts
 MAX_HINTS = 20   # the floor's findings per call
 VERDICTS = ("confirmed", "refuted", "unsure")
 TOKENS_PER_KB = 550   # input tokens per KB of prompt text (S0), for --plan only
-CLAIM_DIRS = ("docs/", "spikes/", "bench/results/")
+SPIKES = "spikes/"                            # throwaway code (rule 3): left out whole, and the count is said
+CLAIM_DIRS = ("docs/", "bench/results/")     # prose and recorded numbers; code in them is reviewed (D-231)
+PROSE = (".md", ".markdown", ".txt", ".rst", ".adoc", ".org", ".csv", ".tsv", ".log")
+RESULTS = (".json", ".jsonl")                # a claim under bench/results/ only: a package.json in docs/ is code
 AGENT_FILES = ("claude.md", "agents.md")
-LICENCE = re.compile(r"(?i)(licen[cs]e|copying)(-[a-z0-9.+-]+)?(\.(md|txt|rst))?")
+LICENCE = re.compile(r"(?i)(licen[cs]e|copying)(-[a-z0-9+-]+(\.[0-9]+)*)?(\.(md|txt|rst))?")   # a dot before digits only
+# Lockfiles a person writes: osv-scanner matches their versions, and says nothing of an index URL or a `replace` (D-231).
+HAND_WRITTEN = ("requirements.txt", "go.mod")
 # llm_vibecoding_standard's tooling as each project copies it; a copy whose blob that repo holds is not reviewed (D-111).
 STANDARD_REPO = pathlib.Path(__file__).resolve().parents[3] / "llm_vibecoding_standard"
 STANDARD_TOOLING = ("standard.mk", "standard.just", "scripts/check-standard.sh", "scripts/commit-msg.sh")
@@ -49,19 +57,41 @@ class ReviewError(RuntimeError):
 
 
 def is_claim(path):
-    """The author's own account of the work, or agent configuration: never in the copy, the diff or the prompt."""
-    parts = path.split("/")
-    if path.startswith(CLAIM_DIRS) or ".claude" in parts[:-1] or parts[-1].lower() in AGENT_FILES:
+    """The author's own account of the work, instructions to an agent, or a spike: never in the copy, the diff or the
+    prompt. The type decides as well as the place (D-231): code under `docs/` runs like any other."""
+    parts, name = path.split("/"), path.lower()
+    if path.startswith(SPIKES) or parts[-1].lower() in AGENT_FILES:
         return True
-    return len(parts) == 1 and path.lower().endswith(".md") and path.lower() != "readme.md"
+    if path.startswith(CLAIM_DIRS) or ".claude" in parts[:-1]:
+        return name.endswith(PROSE) or path.startswith("bench/results/") and name.endswith(RESULTS)
+    return len(parts) == 1 and name.endswith(".md") and name != "readme.md"
+
+
+def is_agent_config(path):
+    """A hook, a setting or a server list the owner's own sessions load: its change is shown in the prompt, and it is
+    kept out of the copy, where a `claude` could load it (D-031, D-231)."""
+    return not is_claim(path) and (".claude" in path.split("/")[:-1] or path.rsplit("/", 1)[-1] == ".mcp.json")
 
 
 def is_lockfile(path):
-    return path.rsplit("/", 1)[-1] in floor.LOCKFILES
+    name = path.rsplit("/", 1)[-1]
+    return name in floor.LOCKFILES and name not in HAND_WRITTEN
 
 
 def is_licence(path):
     return LICENCE.fullmatch(path.rsplit("/", 1)[-1]) is not None
+
+
+def is_licence_text(repo, head, path):
+    """A licence by its name that is no program either: not executable, no `#!` (D-231)."""
+    if not is_licence(path):
+        return False
+    env = dict(gitrange.git_env(), GIT_LITERAL_PATHSPECS="1")
+    entry = _git(repo, "ls-tree", "-z", head, "--", path, env=env).split(b"\0")[0]
+    if not entry:
+        return True   # deleted at head
+    mode, _, blob = entry.split(b"\t", 1)[0].split()
+    return mode == b"100644" and not _git(repo, "cat-file", "blob", blob.decode()).startswith(b"#!")
 
 
 def shipped_by_standard(repo, head, path, standard=None):
@@ -98,7 +128,7 @@ def load_pack(profile=None):
 
 def make_copy(repo, head, dest):
     """The tree at `head` without claims, written into `dest`. Returns the unread list (symlinks, submodules)."""
-    return floor.export_tree(repo, head, dest, keep=lambda path: not is_claim(path))
+    return floor.export_tree(repo, head, dest, keep=lambda path: not is_claim(path) and not is_agent_config(path))
 
 
 def _git(repo, *args, env=None):
@@ -119,32 +149,54 @@ def file_diff(repo, base, head, path, attr_source):
     """One file's change, read so that nothing in the tree can steer it: no external diff, no text converter, the
     tree's attributes ignored (`attr_source` is the empty tree), the path taken literally."""
     env = dict(gitrange.git_env(), GIT_LITERAL_PATHSPECS="1")
-    out = _git(repo, f"--attr-source={attr_source}", "diff", "--no-ext-diff", "--no-textconv",
-               "--no-color", "--no-renames", base, head, "--", path, env=env)
+    argv = [f"--attr-source={attr_source}", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+    out = _git(repo, *argv, base, head, "--", path, env=env)
+    if BINARY.search(out):   # one NUL byte is enough for git to show nothing: what is text for the rest is shown
+        out = _git(repo, *argv, "--text", base, head, "--", path, env=env)
+        body = out[:SAMPLE]
+        odd = sum(1 for b in body if b < 32 and b not in b"\t\n\r\f\x1b" or b == 127)
+        if odd > len(body) / 100:
+            return None
+        out = out.replace(b"\0", b"\\x00")
     return out.decode(errors="backslashreplace")
 
 
+BINARY = re.compile(rb"^Binary files .* differ$", re.M)
+SAMPLE = 200_000
+
+
+@dataclasses.dataclass
+class Left:
+    """What of a range's change no call shows, by the reason (D-111, D-231)."""
+    lockfiles: list = dataclasses.field(default_factory=list)   # the floor's osv-scanner reads their versions
+    claims: int = 0                                              # the author's account of the work
+    spikes: int = 0                                              # throwaway code, not reviewed
+    unshown: list = dataclasses.field(default_factory=list)     # licence text, unmodified copies of the standard's files
+    binaries: list = dataclasses.field(default_factory=list)    # nothing to read
+
+
 def range_diff(repo, base, head):
-    """(sections, lockfiles, claims, unshown): the changed files' diffs as (path, text) pairs, the lockfiles left to the
-    floor, the number of claim files left out, and the licence and standard files named but not shown (D-111)."""
+    """(sections, left): the changed files' diffs as (path, text) pairs, and a `Left` with what is not shown."""
     names = changed_files(repo, base, head)
     empty = gitrange.empty_tree(repo)
-    sections, lockfiles, claims, unshown, size = [], [], 0, [], 0
+    sections, left, size = [], Left(), 0
     for name in names:
         if is_claim(name):
-            claims += 1
+            left.claims += 1
+            left.spikes += name.startswith(SPIKES)
         elif is_lockfile(name):
-            lockfiles.append(name)
-        elif is_licence(name) or shipped_by_standard(repo, head, name):
-            unshown.append(name)
+            left.lockfiles.append(name)
+        elif is_licence_text(repo, head, name) or shipped_by_standard(repo, head, name):
+            left.unshown.append(name)
+        elif (text := file_diff(repo, base, head, name, empty)) is None:
+            left.binaries.append(name)
         else:
-            text = file_diff(repo, base, head, name, empty)
             size += len(text.encode())
             if size > RANGE_BYTES:
                 raise ReviewError(f"the diff of {base[:12]}..{head[:12]} passes {RANGE_BYTES:,} bytes; review a "
                                   "shorter range")
             sections.append((name, text))
-    return sections, lockfiles, claims, unshown
+    return sections, left
 
 
 def split(sections, cap=CAP_BYTES):
@@ -171,7 +223,7 @@ def split(sections, cap=CAP_BYTES):
 
 def hint_line(n, finding):
     """One numbered line: a scanner's finding with its tool, severity, file and first line (D-118)."""
-    return f"H{n} {finding['tool']} {finding['severity']} {finding['file']}: {finding['lines'][0]}"
+    return shown(f"H{n} {finding['tool']} {finding['severity']} {finding['file']}: {finding['lines'][0]}")
 
 
 def numbered(rows):
@@ -195,6 +247,20 @@ def fenced(text):
     return f"<<DATA {token}>>\n{text}<<END {token}>>\n"
 
 
+def listed(says, names):
+    """`says`, then the file names between data markers, one a line: whoever wrote the code chose them (D-231)."""
+    return f"{says}\n" + fenced("\n".join(map(shown, names)))
+
+
+def left_lines(left):
+    """What the reviewer is told of the files no call shows."""
+    return [listed(says, names) for says, names in (
+        ("Changed, not shown: licence text and unmodified copies of shared project tooling:", left.unshown),
+        ("Changed lockfiles, not shown; a scanner matches their versions against known advisories, and nothing else is "
+         "checked in them:", left.lockfiles),
+        ("Changed binary files, not shown; if the code runs or loads one of them, say so:", left.binaries)) if names]
+
+
 ENTRY_HERE, ENTRY_ELSEWHERE, ENTRY_ONLY, ENTRY_DONE = "here", "elsewhere", "only", "done"
 
 
@@ -212,7 +278,7 @@ def _profile_lines(profile, entry_points=ENTRY_HERE):
     return lines
 
 
-def prompt(profile, part, others, over, hint_lines=(), unshown=(), prototype=None, entry_points=ENTRY_HERE):
+def prompt(profile, part, others, over, hint_lines=(), left=Left(), prototype=None, entry_points=ENTRY_HERE):
     """The user message of one call: the profile, the prototype when the project is a rewrite (D-116), this part's
     diff, what other calls cover, what is too large to show, what is not the project's logic, and the numbered hint
     lines from `hints` (D-118). `entry_points` (D-183): `here` the call checks them beside its part, `elsewhere` a
@@ -233,12 +299,12 @@ def prompt(profile, part, others, over, hint_lines=(), unshown=(), prototype=Non
     if part:
         lines.append("The change under review (the copy is at its head):\n" + fenced("".join(t for _, t in part)))
     if others:
-        lines.append("Also changed in this range, reviewed in other calls: " + ", ".join(others) + ".")
+        lines.append(listed("Also changed in this range, reviewed in other calls:", others))
     if over:
-        lines.append("Changed, but the diff is too large to show; read these in the copy: " + ", ".join(over) + ".")
-    if unshown:
-        lines.append("Changed, not shown: licence text and unmodified copies of shared project tooling: "
-                     + ", ".join(unshown) + ".")
+        lines.append(listed("Changed, but the diff is too large to show; read each of these in the copy, in full: the "
+                            f"Read tool returns at most {READ_LINES:,} lines at a time, so read a longer one in parts, "
+                            "with an offset:", over))
+    lines += left_lines(left)
     if hint_lines:
         lines.append("Scanner findings in the changed files (hints, numbered):\n" + fenced("\n".join(hint_lines)))
         lines.append("Answer every numbered hint in `hints`.")
@@ -338,14 +404,13 @@ def prototype_of(profile):
 
 def plan_calls(repo, base, head, profile, findings, cap=CAP_BYTES, prototype=None):
     """Every call of a review of `base..head`: a list of dicts with the part's files, the files other calls show, the
-    prompt and its size, and its hint numbers (`hints`: number to finding id), plus what was left to the floor, the
-    claims left out and the files not shown. A call's hints are those of its own files; the files too large to show
+    prompt and its size, and its hint numbers (`hints`: number to finding id), plus the `Left` of the range. A call's hints are those of its own files; the files too large to show
     go with the first call, which alone owes them; every other call is told another call reads them (T-122: in a
     17-call review each call was told to read the same file, and 6 that did not were INCONCLUSIVE although 8 others
     had read it). `prototype` is the label from `prototype_of`. With several parts and a profile that names
     entry points, the entry points get a call of their own, last, and the parts are told so (D-183, T-084: in C-12's
     run 1 every part re-read the same entry points and listed the rest as unexamined). Nothing is run."""
-    sections, lockfiles, claims, unshown = range_diff(repo, base, head)
+    sections, left = range_diff(repo, base, head)
     parts, over = split(sections, cap)
     files = [name for name, _ in sections]
     split_entry = len(parts) > 1 and bool(profile.entry_points)
@@ -355,16 +420,16 @@ def plan_calls(repo, base, head, profile, findings, cap=CAP_BYTES, prototype=Non
         owed = over if i == 0 else []
         others = [name for name in files if name not in own and name not in owed]
         hint_lines, ids = hints(findings, own + owed)
-        text = prompt(profile, part, others, owed, hint_lines, unshown, prototype,
+        text = prompt(profile, part, others, owed, hint_lines, left, prototype,
                       ENTRY_ELSEWHERE if split_entry else ENTRY_HERE)
         calls.append({"files": own, "others": others, "over": owed, "prompt": text, "hints": ids,
                       "diff_bytes": sum(len(t.encode()) for _, t in part), "scope": files})
     if split_entry:
         others = list(files)   # the first call reads the files too large to show (T-122)
-        text = prompt(profile, [], others, [], (), unshown, prototype, ENTRY_ONLY)
+        text = prompt(profile, [], others, [], (), left, prototype, ENTRY_ONLY)
         calls.append({"files": [], "others": others, "over": [], "prompt": text, "hints": {}, "diff_bytes": 0,
                       "entry_points": True, "scope": files})
-    return calls, lockfiles, claims, unshown
+    return calls, left
 
 
 def scratch_copy(repo, head):
@@ -408,7 +473,7 @@ def judge(outcome, over, tree=None, elsewhere=(), scope=None):
     if said == "INCONCLUSIVE":
         reasons.append(f"the reviewer left {len(answer.get('unexamined') or [])} part(s) unexamined")
     read = {_relative(path) for name, path in outcome.tool_calls if name == "Read" and path}
-    unread = [name for name in over if name not in read]
+    unread = [name for name in over if not read_whole(outcome, name, tree)]
     if unread:
         reasons.append(f"{len(unread)} file(s) not shown and not read (principle 4)")
     if tree is not None and said != "INCONCLUSIVE":
@@ -420,13 +485,33 @@ def judge(outcome, over, tree=None, elsewhere=(), scope=None):
     return (invoke.INCONCLUSIVE if reasons else invoke.OK), verdict, reasons
 
 
+def read_whole(outcome, name, tree):
+    """True when the Read tool returned every line of `name`, in one read or in several (D-231)."""
+    seen = set()
+    for path, numbers in outcome.lines_read.items():
+        if _relative(path) == name:
+            seen |= numbers
+    try:
+        lines = (tree / name).read_bytes().count(b"\n") + 1 if tree is not None else 1
+        if tree is not None and (tree / name).read_bytes().endswith(b"\n"):
+            lines -= 1
+    except OSError:
+        return False   # not in the copy, so nobody read it
+    return bool(seen or not lines) and seen >= set(range(1, lines + 1))
+
+
+def in_copy(path):
+    """A path the reviewer named, as one inside the copy: not absolute, not climbing out of it."""
+    return bool(path) and not path.startswith("/") and ".." not in path.split("/")
+
+
 def unexamined_in_copy(items, tree):
     """The files of the copy that the `unexamined` items name."""
     found = set()
     for item in items:
         for word in PATH_WORD.findall(str(item)):
             path = _relative(word.rstrip(".:,;"))
-            if path and not path.startswith("/") and ".." not in path.split("/") and (tree / path).is_file():
+            if in_copy(path) and (tree / path).is_file():
                 found.add(path)
     return found
 
@@ -468,9 +553,24 @@ def outside(tool_calls):
     """Tool calls that named an absolute path outside the copy and the prototype's copy (D-116): a sign of injected
     text steering the reviewer. The CLI's own saved tool output, which it reads back when a result is too long, sits
     in the sandbox's empty home and is not counted (T-087)."""
-    return sum(1 for _, path in tool_calls
-               if path and str(path).startswith("/") and not str(path).startswith((sandbox.TREE, sandbox.PROTOTYPE))
-               and not SPILLED.fullmatch(str(path)))
+    return sum(1 for _, path in tool_calls if path and is_outside(path))
+
+
+def confined(outcome):
+    """The outcome, or an ERROR without its answer when a tool returned something from outside the copy: text in the
+    reviewed code steered the reviewer past the CLI's own confinement, and the answer may carry what it read (D-234)."""
+    paths = {path for path in outcome.paths_read if is_outside(path)}
+    if not paths:
+        return outcome
+    return dataclasses.replace(outcome, status=invoke.ERROR, answer=None, reasons=[
+        f"{len(paths)} path(s) outside the copy were read: nothing of this answer is kept (D-234)"])
+
+
+def is_outside(path):
+    """The path as the sandbox resolves it, from the copy's root: `/work/tree/../x` and `/work/tree-2` are outside."""
+    full = posixpath.normpath(posixpath.join(sandbox.TREE, str(path)))
+    return not any(full == root or full.startswith(root + "/") for root in (sandbox.TREE, sandbox.PROTOTYPE)) \
+        and not SPILLED.fullmatch(full)
 
 
 def to_finding(item, model, tree):
@@ -479,7 +579,7 @@ def to_finding(item, model, tree):
     quote = [line.strip()[:300] for line in str(item.get("evidence") or "").splitlines() if line.strip()][:5]
     target = tree / file
     try:
-        text = target.read_text(errors="replace") if file and target.is_file() else ""
+        text = target.read_text(errors="replace") if in_copy(file) and target.is_file() else ""   # D-231
     except OSError:
         text = ""
     return {"check": "review", "tool": "claude -p", "tool_version": model, "severity": item.get("severity"),
@@ -519,6 +619,14 @@ def _sandboxed(tree, command, prototype=None):
                                  **sandbox.billed(invoke.billing(), pathlib.Path.home()))
 
 
+def _ask(call, model, pack, tree, binds, raw, timeout, claude, wrap):
+    """One model call over the copy at `tree`, `binds` its prototype's copy or nothing; `pack` is (system prompt,
+    answer schema)."""
+    return confined(invoke.run(call["prompt"], model, *pack, timeout, claude=claude, tools=TOOLS,
+                               wrap=lambda command: wrap(tree, command, *binds), raw_path=raw,
+                               add_dirs=(sandbox.PROTOTYPE,) if binds else ()))
+
+
 def run(st, prof, base, head, model, timeout=900, claude="claude", wrap=_sandboxed):
     """Review `base..head` of the profiled repo, or with `base` None the whole tree at `head` (D-112): one call per
     part, findings into the store, a log row per call. Returns the rows. `wrap(tree, command)` makes the sandboxed
@@ -530,13 +638,13 @@ def run(st, prof, base, head, model, timeout=900, claude="claude", wrap=_sandbox
     if not commits:
         raise ReviewError(f"no commit in {base}..{head}")
     proto = prototype_of(prof)
-    calls, lockfiles, claims, unshown = plan_calls(prof.repo, base_sha, head_sha, prof, st.findings(prof.name),
-                                                   prototype=proto and proto[2])
+    calls, left = plan_calls(prof.repo, base_sha, head_sha, prof, st.findings(prof.name), prototype=proto and proto[2])
     system_prompt, schema = load_pack(prof)
     run_id = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3)
     common = {"run": run_id, "base": base_sha, "head": head_sha, "whole": base is None, "commits": commits,
               "model": model, "pack": prof.pack or "own",
-              "fuguhiki": __version__, "lockfiles": len(lockfiles), "claims_left_out": claims, "not_shown": len(unshown),
+              "fuguhiki": __version__, "lockfiles": len(left.lockfiles), "claims_left_out": left.claims,
+              "spikes": left.spikes, "binaries": len(left.binaries), "not_shown": len(left.unshown),
               "parts": len(calls), "prototype": proto and proto[2]}
     span = f"{base_sha[:12]}..{head_sha[:12]}" if base is not None else f"whole tree at {head_sha[:12]}"
     rows = []
@@ -550,17 +658,15 @@ def run(st, prof, base, head, model, timeout=900, claude="claude", wrap=_sandbox
         for i, call in enumerate(calls, 1):
             raw = st.review_dir(prof.name) / f"{run_id}-{i}.events.json"
             started = time.monotonic()
-            outcome = invoke.run(call["prompt"], model, system_prompt, schema, timeout, claude=claude, tools=TOOLS,
-                                 wrap=lambda command: wrap(tree, command, *binds), raw_path=raw,
-                                 add_dirs=(sandbox.PROTOTYPE,) if proto else ())
-            status, verdict, reasons = judge(outcome, call["over"], tree, call["others"] + unshown,
+            outcome = _ask(call, model, (system_prompt, schema), tree, binds, raw, timeout, claude, wrap)
+            status, verdict, reasons = judge(outcome, call["over"], tree, call["others"] + left.unshown + left.binaries,
                                              scope=None if base is None else call["scope"])
             ids, by_severity = [], {s: 0 for s in store.SEVERITIES}
             answered = dict.fromkeys((*VERDICTS, "unanswered", "unknown"), 0)
             if outcome.status == invoke.OK:
                 for item in outcome.answer.get("findings") or []:
                     if item.get("severity") in store.SEVERITIES:
-                        ids.append(st.record(prof.name, to_finding(item, model, tree))["id"])
+                        ids.append(st.record(prof.name, to_finding(item, model, tree), reopen=not prof.fork)["id"])
                         by_severity[item["severity"]] += 1
                 answered = answer_hints(st, prof.name, call["hints"], outcome.answer, model, run_id, span)
             row = dict(common, when=_now(), part=i, status=status, verdict=verdict, reasons=reasons,
@@ -595,7 +701,6 @@ def _prototype_binds(proto, scratch):
 # INCONCLUSIVE itself, FLAGGED without a finding, a safeguard stop, an ERROR) is not a reading left undone.
 UNREAD_REASONS = (re.compile(r"\d+ file\(s\) in the copy listed as unexamined and not read \(D-111\)"),
                   re.compile(r"\d+ file\(s\) not shown and not read \(principle 4\)"))
-READ_LINES = 2000   # what one Read returns; a longer file is read in parts
 
 
 def _only_unread(reasons):
@@ -621,14 +726,14 @@ def _check_latest(st, name, rows):
         raise ReviewError(f"run {run_id} is not the latest over its commits on {model}: {', '.join(later)} came after")
 
 
-def follow_up_prompt(profile, sections, lines, others, unshown):
+def follow_up_prompt(profile, sections, lines, others, left):
     """The user message of a follow-up call (T-111, D-207): the files to read with their length, the change in them,
     what other calls covered. The earlier reviewer's own words are never quoted back: they may carry the code's text."""
     out = _profile_lines(profile, ENTRY_DONE)
     out.append("An earlier call of this review left the files below unread. This call completes it: read each of them "
                "in the copy and review it as the system prompt says, starting from its part of the change when one is "
                "shown below.")
-    out.append("Files to read: " + "; ".join(f"{path} ({n:,} lines)" for path, n in lines.items()) + ".")
+    out.append(listed("Files to read, each with its number of lines:", [f"{path} ({n:,} lines)" for path, n in lines.items()]))
     out.append(f"The Read tool returns at most {READ_LINES:,} lines at a time: read a longer file in parts, with an "
                "offset.")
     out.append("A file outside the exposure profile above still runs on the owner's machine, with the owner's rights "
@@ -640,11 +745,8 @@ def follow_up_prompt(profile, sections, lines, others, unshown):
     elif shown:
         out.append("These files changed in this range; the change is too large to show here: read them in the copy.")
     if others:
-        out.append("Also changed in this range, reviewed in other calls: " + ", ".join(others) + ".")
-    if unshown:
-        out.append("Changed, not shown: licence text and unmodified copies of shared project tooling: "
-                   + ", ".join(unshown) + ".")
-    return "\n".join(out)
+        out.append(listed("Also changed in this range, reviewed in other calls:", others))
+    return "\n".join(out + left_lines(left))
 
 
 def follow_up_calls(st, prof, run_id, model, tree):
@@ -658,7 +760,7 @@ def follow_up_calls(st, prof, run_id, model, tree):
     _check_latest(st, prof.name, rows)
     base, head = rows[0]["base"], rows[0]["head"]
     proto = prototype_of(prof)
-    calls, _, _, unshown = plan_calls(prof.repo, base, head, prof, [], prototype=proto and proto[2])
+    calls, left = plan_calls(prof.repo, base, head, prof, [], prototype=proto and proto[2])
     if len(calls) != rows[0]["parts"]:
         raise ReviewError(f"run {run_id} had {rows[0]['parts']} call(s); its range now plans {len(calls)}")
     sections = range_diff(prof.repo, base, head)[0]
@@ -673,10 +775,11 @@ def follow_up_calls(st, prof, run_id, model, tree):
         call = calls[part - 1]
         given = row.get("skipped") or row.get("over") or call["over"]   # a row before T-122 owed its own copy
         read = {_relative(path) for name, path in outcome.tool_calls if name == "Read" and path}
-        listed = unexamined_in_copy((outcome.answer or {}).get("unexamined") or [], tree)
+        named = unexamined_in_copy((outcome.answer or {}).get("unexamined") or [], tree)
         if not rows[0].get("whole"):   # a range run owes only the files its range changed (D-216)
-            listed &= set(call["scope"])
-        skipped = sorted((listed - read - set(call["others"]) - set(unshown)) | {n for n in given if n not in read})
+            named &= set(call["scope"])
+        skipped = sorted((named - read - set(call["others"]) - set(left.unshown) - set(left.binaries))
+                         | {n for n in given if not read_whole(outcome, n, tree)})
         skipped = [path for path in skipped if (tree / path).is_file()]
         if not skipped:
             why_not.append(f"call {part}: no unread file of the copy found in its events")
@@ -684,14 +787,14 @@ def follow_up_calls(st, prof, run_id, model, tree):
         lines = {path: len((tree / path).read_bytes().splitlines()) for path in skipped}
         # the part's own files were shown to the call it completes: for this call they are reviewed elsewhere
         others = [name for name in call["files"] + call["others"] if name not in skipped]
-        text = follow_up_prompt(prof, sections, lines, others, unshown)
+        text = follow_up_prompt(prof, sections, lines, others, left)
         follow.append({"part": part, "skipped": skipped, "lines": lines, "others": others, "prompt": text,
                        "bytes": sum((tree / path).stat().st_size for path in skipped),
                        "scope": None if rows[0].get("whole") else call["scope"]})
     if not follow:
         raise ReviewError(f"run {run_id} has no call a follow-up can complete" + (": " + "; ".join(why_not)
                                                                                    if why_not else ""))
-    return rows, follow, unshown
+    return rows, follow, left
 
 
 def follow_up(st, prof, run_id, model, timeout=900, claude="claude", wrap=_sandboxed):
@@ -706,25 +809,23 @@ def follow_up(st, prof, run_id, model, timeout=900, claude="claude", wrap=_sandb
     scratch, tree, unread = scratch_copy(prof.repo, rows[0]["head"])
     out = []
     try:
-        rows, calls, unshown = follow_up_calls(st, prof, run_id, model, tree)
+        rows, calls, left = follow_up_calls(st, prof, run_id, model, tree)
         binds = _prototype_binds(proto, scratch)
         keep = ("run", "base", "head", "whole", "commits", "model", "pack", "lockfiles", "claims_left_out",
-                "not_shown", "parts", "prototype")
+                "spikes", "binaries", "not_shown", "parts", "prototype")
         common = {k: rows[0].get(k) for k in keep}
         for call in calls:
             tag = secrets.token_hex(3)
             raw = st.review_dir(prof.name) / f"{run_id}-{call['part']}-follow-{tag}.events.json"
             started = time.monotonic()
-            outcome = invoke.run(call["prompt"], model, system_prompt, schema, timeout, claude=claude, tools=TOOLS,
-                                 wrap=lambda command: wrap(tree, command, *binds), raw_path=raw,
-                                 add_dirs=(sandbox.PROTOTYPE,) if proto else ())
-            status, verdict, reasons = judge(outcome, call["skipped"], tree, call["others"] + unshown,
+            outcome = _ask(call, model, (system_prompt, schema), tree, binds, raw, timeout, claude, wrap)
+            status, verdict, reasons = judge(outcome, call["skipped"], tree, call["others"] + left.unshown + left.binaries,
                                              scope=call["scope"])
             ids, by_severity = [], {s: 0 for s in store.SEVERITIES}
             if outcome.status == invoke.OK:
                 for item in outcome.answer.get("findings") or []:
                     if item.get("severity") in store.SEVERITIES:
-                        ids.append(st.record(prof.name, to_finding(item, model, tree))["id"])
+                        ids.append(st.record(prof.name, to_finding(item, model, tree), reopen=not prof.fork)["id"])
                         by_severity[item["severity"]] += 1
             row = dict(common, fuguhiki=__version__, when=_now(), part=call["part"], follow_up=tag,
                        skipped=call["skipped"], status=status, verdict=verdict, reasons=reasons,
@@ -769,11 +870,11 @@ def entry_prompt(profile, lines, sinks=()):
     out.append(f"This call reviews only {which}, the files below, in the copy at its head: read each "
                "of them in full and review it as the system prompt says, following each one's input into the rest of "
                "the tree as far as it needs. The rest of the tree is not under review in this run.")
-    out.append("Files to read: " + "; ".join(f"{path} ({n:,} lines)" for path, n in lines.items()) + ".")
+    out.append(listed("Files to read, each with its number of lines:", [f"{path} ({n:,} lines)" for path, n in lines.items()]))
     for sink, sites in sinks:
-        out.append(f"Call sites of {_sink_name(sink)}, which the profile names as a sink: "
-                   + "; ".join(f"{path} line{'s' if len(ns) > 1 else ''} {', '.join(map(str, ns))}"
-                               for path, ns in sites.items()) + ".")
+        out.append(listed(f"Call sites of {_sink_name(sink)}, which the profile names as a sink:",
+                          [f"{path} line{'s' if len(ns) > 1 else ''} {', '.join(map(str, ns))}"
+                           for path, ns in sites.items()]))
     if sinks:
         out.append("For each call site, follow its argument back to where it comes from, and report a finding "
                    "wherever untrusted text reaches it unescaped or unchecked.")
@@ -853,15 +954,13 @@ def run_entry_points(st, prof, head, model, timeout=900, claude="claude", wrap=_
         binds = _prototype_binds(proto, scratch)
         raw = st.review_dir(prof.name) / f"{run_id}-entry.events.json"
         started = time.monotonic()
-        outcome = invoke.run(call["prompt"], model, system_prompt, schema, timeout, claude=claude, tools=TOOLS,
-                             wrap=lambda command: wrap(tree, command, *binds), raw_path=raw,
-                             add_dirs=(sandbox.PROTOTYPE,) if proto else ())
+        outcome = _ask(call, model, (system_prompt, schema), tree, binds, raw, timeout, claude, wrap)
         status, verdict, reasons = judge(outcome, call["files"], tree, rest)
         ids, by_severity = [], {s: 0 for s in store.SEVERITIES}
         if outcome.status == invoke.OK:
             for item in outcome.answer.get("findings") or []:
                 if item.get("severity") in store.SEVERITIES:
-                    ids.append(st.record(prof.name, to_finding(item, model, tree))["id"])
+                    ids.append(st.record(prof.name, to_finding(item, model, tree), reopen=not prof.fork)["id"])
                     by_severity[item["severity"]] += 1
         row = {"run": run_id, "head": head_sha, "model": model, "pack": prof.pack or "own", "fuguhiki": __version__,
                "when": _now(), "entry_points": prof.entry_points, "status": status, "verdict": verdict,

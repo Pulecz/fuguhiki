@@ -449,5 +449,97 @@ class Cli(Base):
         self.assertIn("toy at 000000000000: 2 of 2 target(s) reached, 1 fuzzed", out)
 
 
+class Hostile(Base):
+    """D-234: a crate's build script or the fuzzed code can write anything into the tree and print anything."""
+
+    def setUp(self):
+        super().setUp()
+        self.secret = self.tmp / "id_rsa"
+        self.secret.write_text("line one\nPRIVATE KEY\n")
+
+    def run_with(self, plant, log=PANIC_LOG):
+        def execute(argv, log_path, timeout):
+            if argv[argv.index("--") + 2:][:2] == ["fuzz", "run"]:
+                plant(pathlib.Path(argv[argv.index(sandbox.TREE) - 1]))
+                log_path.write_text(log)
+                return 1
+            return 0
+        [row] = self.fuzz(execute, wanted=["parse"])
+        kept = [p for p in self.st.fuzz_dir("toy").rglob("*") if p.is_file() and p.suffix != ".log"]
+        return row, kept
+
+    def artifacts(self, tree):
+        path = tree / "fuzz" / "artifacts" / "parse"
+        path.mkdir(parents=True)
+        return path
+
+    def test_a_reproducer_that_is_a_link_is_not_copied(self):
+        row, kept = self.run_with(lambda tree: (self.artifacts(tree) / "crash-x").symlink_to(self.secret))
+        self.assertEqual((row["status"], kept), (fuzz.ERROR, []))
+        self.assertIn("not a plain file", row["reasons"][0])
+
+    def test_an_artifacts_directory_that_is_a_link_is_not_read(self):
+        away = self.tmp / "away" / "parse"
+        away.mkdir(parents=True)
+        (away / "crash-x").write_text("secret")
+        row, kept = self.run_with(lambda tree: (tree / "fuzz" / "artifacts").symlink_to(away.parent))
+        self.assertEqual((row["status"], kept), (fuzz.ERROR, []))
+
+    def test_a_pipe_or_a_huge_reproducer_does_not_hold_the_run(self):
+        row, _ = self.run_with(lambda tree: os.mkfifo(self.artifacts(tree) / "crash-x"))
+        self.assertEqual(row["status"], fuzz.ERROR)
+        with mock.patch.object(fuzz, "REPRODUCER_MAX", 4):
+            row, kept = self.run_with(lambda tree: (self.artifacts(tree) / "crash-x").write_bytes(b"12345"))
+        self.assertEqual((row["status"], kept), (fuzz.ERROR, []))
+
+    def test_the_quoted_line_comes_from_the_tree_only(self):
+        def swap(tree):
+            (tree / "src" / "lib.rs").unlink()
+            (tree / "src" / "lib.rs").symlink_to(self.secret)
+            (self.artifacts(tree) / "crash-x").write_bytes(b"x")
+        for log in (PANIC_LOG.replace("src/lib.rs:4", f"../../../../../../..{self.secret}:2"),
+                    PANIC_LOG.replace("src/lib.rs:4", f"{self.secret}:2"), PANIC_LOG.replace("lib.rs:4", "lib.rs:2")):
+            with self.subTest(log=log.splitlines()[1]):
+                self.run_with(swap, log)
+                self.assertNotIn("PRIVATE", (self.st.root / "findings" / "toy.jsonl").read_text())
+
+    def test_a_log_keeps_its_two_ends(self):
+        log_path = self.tmp / "big.log"
+        with mock.patch.object(fuzz, "LOG_HALF", 100_000):
+            code = fuzz._execute(["/usr/bin/python", "-c", "print('first')\nfor i in range(200000): print('noise', i)\n"
+                                  "print('stat::number_of_executed_units: 7')"], log_path, 60)
+        text = log_path.read_text()
+        self.assertEqual(code, 0)
+        self.assertLess(len(text), 400_000)
+        self.assertTrue(text.startswith("first"))
+        self.assertIn("bytes left out by fuguhiki", text)
+        self.assertEqual(fuzz.stats(text)["inputs"], 7)
+
+    def test_a_log_that_cannot_be_written_is_said(self):
+        with mock.patch.object(fuzz, "_keep_ends", side_effect=OSError("No space left on device")):
+            with self.assertRaisesRegex(fuzz.FuzzError, "No space left"):
+                fuzz._execute(["/bin/sh", "-c", "echo x"], self.tmp / "full.log", 60)
+
+    def test_the_fetch_starts_outside_the_tree(self):
+        """cargo reads `.cargo/config.toml` from its working directory up; its `build.rustc` names a program to run."""
+        tree, home = self.tmp / "t", self.tmp / "h"
+        tree.mkdir()
+        home.mkdir()
+        fetch = sandbox.cargo_argv(tree, home, ["cargo", "fetch"], network=True)
+        self.assertEqual(fetch[fetch.index("--chdir") + 1], "/work")
+        build = sandbox.cargo_argv(tree, home, ["cargo", "fuzz", "build"])
+        self.assertEqual(build[build.index("--chdir") + 1], sandbox.TREE)
+        fake = Fake()
+        self.fuzz(fake)
+        self.assertEqual(fake.calls[0][0][-1], f"{sandbox.TREE}/fuzz/Cargo.toml")
+
+    def test_a_fixed_crash_that_comes_back_is_open_again(self):
+        self.fuzz(Fake(crash=["parse"]))
+        [finding] = self.st.findings("toy")
+        self.st.set_status("toy", finding["id"], "fixed", "in abc")
+        self.fuzz(Fake(crash=["parse"]))
+        self.assertEqual([f["status"] for f in self.st.findings("toy")], ["open"])
+
+
 if __name__ == "__main__":
     unittest.main()
