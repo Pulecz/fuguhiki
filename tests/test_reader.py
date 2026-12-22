@@ -388,7 +388,7 @@ class Judge(Base):
         self.fetched.refused.append(("package/link", reader.LINK))
         self.assertEqual(self.read(events(answer("BENIGN"))).status, invoke.OK)
         self.fetched.refused.append(("package/hook2.js", "over the cap"))
-        self.assertIn("1 archive member(s)", self.read(events(answer("BENIGN"))).reasons[0])
+        self.assertIn("1 file(s) that may hold code", self.read(events(answer("BENIGN"))).reasons[0])
 
     def test_an_answer_after_a_read_outside_the_copy_is_dropped(self):
         log = json.loads(events(answer("MALICIOUS", [QUOTED])))
@@ -892,10 +892,123 @@ class Hostile(Base):
     def test_a_wheels_data_directory_installs_beside_the_rest(self):   # D-240
         for path, stage in (("evil-1.0.data/purelib/six.py", "import"), ("evil-1.0.data/platlib/evil/__init__.py", "import"),
                             ("evil-1.0.data/data/lib/python9.9/site-packages/x.pth", "install"),
-                            ("evil-1.0.data/scripts/run", "command"), ("evil-1.0.data/data/share/six.py", "code")):
+                            ("evil-1.0.data/scripts/run", "command"), ("evil-1.0.data/data/share/six.py", "code"),
+                            ("evil-1.0.data/data/lib64/python9.9/site-packages/six.py", "import"),   # D-242: from here on
+                            ("evil-1.0.data/data/bin/run", "command"), ("evil-1.0.data/data/lib/python9.9/os.py", "command"),
+                            ("evil-1.0.data/data/pyvenv.cfg", "install"), ("evil-1.0.data/headers/six.py", "code")):
             for parts, top in (((), ""), (("wheel", "sdist"), "wheel/")):
                 with self.subTest(path=path, top=top):
+                    (self.tmp / top / path).parent.mkdir(parents=True, exist_ok=True)
+                    (self.tmp / top / path).write_text("x = 1\n")
                     self.assertEqual(reader.run_order(fast.PYPI, self.tmp, [(top + path, 1)], parts), [(stage, top + path, 1)])
+
+
+class RunsFirst(Base):
+    """D-242: each row ran when its package was installed with the uv, pip and npm of 2026-12-22, and stood under `code` or
+    `data`, so a reading that left it out counted as OK."""
+
+    def stages(self, registry, files, parts=()):
+        tree = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+        for name, text in files.items():
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            (tree / name).write_text(text, encoding="utf-8")
+        return {path: stage for stage, path, _ in
+                reader.run_order(registry, tree, [(name, len(text)) for name, text in files.items()], parts)}
+
+    def python(self, files, parts=()):
+        return self.stages(fast.PYPI, files, parts)
+
+    def npm(self, pkg, *files, **texts):
+        return self.stages(fast.NPM, {"package.json": json.dumps(pkg), "index.js": "", **dict.fromkeys(files, "x"), **texts})
+
+    def test_a_package_without_an_init_above_it(self):
+        got = self.python({"ns/a/b/c/__init__.py": "", "ns/a/b/c/deep.py": "", "ns/mod.py": "", "tests/test_x.py": "", "src/ns/m.py": "",
+                           "src/tests/test_y.py": "", "x.data/purelib/pad/__init__.py": "", "x.data/purelib/pad/sub/__init__.py": ""})
+        self.assertEqual(got, {"ns/a/b/c/__init__.py": "import", "ns/a/b/c/deep.py": "code", "ns/mod.py": "import",
+                               "tests/test_x.py": "code", "src/ns/m.py": "import", "src/tests/test_y.py": "code",
+                               "x.data/purelib/pad/__init__.py": "import", "x.data/purelib/pad/sub/__init__.py": "import"})
+
+    def test_what_an_entry_point_names(self):
+        files = {"pad/__init__.py": "", "pad/deep/cli.py": "", "pad/deep/plug/__init__.py": "", "pad/other.py": "",
+                 "pad-1.0.dist-info/entry_points.txt": "[console_scripts]\nrun = pad.deep.cli:main\n[pytest11]\nx=pad.deep.plug\n"}
+        got = self.python(files)
+        self.assertEqual([got[path] for path in list(files)[:4]], ["import", "command", "command", "code"])
+        beside = self.python({f"{top}/{name}": text for top in ("wheel", "sdist") for name, text in files.items()}, ("wheel", "sdist"))
+        self.assertEqual((beside["wheel/pad/deep/cli.py"], beside["sdist/pad/deep/cli.py"]), ("command", "code"))
+
+    def test_what_a_build_names(self):
+        for name, text, path in (
+                ("pyproject.toml", '[build-system]\nbuild-backend = "back"\nbackend-path = ["_b"]\n', "_b/back.py"),
+                ("pyproject.toml", '[tool.setuptools]\ncmdclass = {build_py = "tools.cmd.B"}\n', "tools/cmd.py"),
+                ("pyproject.toml", '[tool.setuptools.dynamic]\nversion = {attr = "pad.v.ver"}\n', "pad/v.py"),
+                ("setup.cfg", "[options]\ncmdclass =\n  build_py = tools.cmd.B\n", "tools/cmd.py"),
+                ("setup.py", "from helper import deep\n", "helper/deep.py"),
+                ("setup.py", "import \uff45vil.m\n", "evil/m.py"),   # Python reads the wide letter as an e
+                ("setup.py", "import one\n", "tools/three.py"),
+                ("a.pth", "import pad.v\n", "pad/v.py"), ("a.start", "pad.v:run\n", "pad/v.py")):
+            with self.subTest(name=name, path=path):
+                got = self.python({name: text, "pad/__init__.py": "", "one.py": "import tools.two\n", "tools/two.py": "from . import three\n",
+                                   "pad/other.py": "", path: ""})
+                self.assertEqual((got[name], got[path], got["pad/other.py"], got["pad/__init__.py"]), ("install", "install", "code", "import"))
+
+    def test_the_package_called_wheel(self):   # a version with one archive has no top directory of ours
+        self.assertEqual(self.python({"wheel/__init__.py": "", "wheel/setup.py": ""})["wheel/setup.py"], "code")
+
+    def test_a_limit_stops_one_package_and_never_the_run(self):   # D-240
+        for data, name, more in ((tar_bytes([("pad-1/setup.py", "file", "x" * 50)]), "pad-1.tar.gz", {"sha256": None}),
+                                 (tar_bytes([("package/package.json", "file", "{}"), ("package/binding.gyp", "file", "x" * 50)]), "p.tgz", {"integrity": None})):
+            meta = {"archives": [{"url": "u", "filename": name, "part": "", **more}], "facts": {}, "others": 0}
+            with self.subTest(name=name), mock.patch.object(reader, "get", return_value=data), \
+                    mock.patch.object(reader, "hash_ok", return_value=True), mock.patch.object(reader, "BUILD_MAX", 9):
+                fetched, why = reader._fetch_into(pathlib.Path(tempfile.mkdtemp(dir=self.tmp)), meta, set())
+                self.assertIsNone(fetched)
+                self.assertIn("characters", why)
+
+    def test_what_a_bundler_takes(self):
+        got = self.npm({"module": "m.mjs", "browser": {"./index.js": "./web.js", "fs": False}}, "m.mjs", "web.js", "other.js")
+        self.assertEqual((got["m.mjs"], got["web.js"], got["other.js"]), ("import", "import", "code"))
+
+    def test_a_build_has_a_limit(self):
+        chain = {"setup.py": "import m0", **{"p/__init__.py": ""}, **{f"p/m{i}.py": f"import p.m{i + 1}" for i in range(99)}}
+        with self.assertRaisesRegex(reader.ReaderError, "steps"):
+            self.python({**chain, "setup.py": "import p.m0"})
+        with mock.patch.object(reader, "BUILD_MAX", 5), self.assertRaisesRegex(reader.ReaderError, "characters"):
+            self.python(chain)
+
+    def test_another_script_of_the_package(self):
+        for hook, scripts in (("npm run setup", {"setup": "node lib/x"}), ("yarn setup", {"presetup": "node lib/x", "setup": "true"}),
+                              ("npm t", {"test": "node lib/x.js"}), ("node --run setup", {"setup": "node lib/x"}), ("nr setup", {"setup": "node lib/x"})):
+            with self.subTest(hook=hook):
+                self.assertEqual(self.npm({"scripts": {"postinstall": hook, **scripts}}, "lib/x.js")["lib/x.js"], "install")
+        self.assertEqual(self.npm({"scripts": {"install": "node a.js", "test": "node lib/x"}}, "lib/x.js")["lib/x.js"], "code")
+
+    def test_what_binding_gyp_names(self):
+        got = self.npm({"name": "n"}, "src/a.cc", "tools/x.js", "gyp/y.py", **{
+            "binding.gyp": "{'includes': ['gyp/b.gypi'], 'sources': ['src/a.cc', '<!(node ./tools/x.js)']}", "gyp/b.gypi": "{'action': ['python', 'y.py']}"})
+        self.assertEqual([got[path] for path in ("binding.gyp", "gyp/b.gypi", "tools/x.js", "gyp/y.py", "src/a.cc")], ["install"] * 4 + ["data"])
+        with mock.patch.object(reader, "BUILD_MAX", 15), self.assertRaisesRegex(reader.ReaderError, "characters"):
+            self.npm({"name": "n"}, **{"binding.gyp": "x" * 10, "a.gypi": "x" * 10})
+
+    def test_commands_as_npm_finds_them(self):
+        self.assertEqual(self.npm({"directories": {"bin": "./cmds"}}, "cmds/run", "other/run"),
+                         {"package.json": "install", "index.js": "import", "cmds/run": "command", "other/run": "data"})
+        for entry in ("/cli.js", "../cli.js"):
+            self.assertEqual(self.npm({"bin": {"run": entry}}, "cli.js")["cli.js"], "command")
+
+    def test_a_package_without_a_way_in(self):
+        files = {"package.json": '{"main": "none.js"}', "lib/a.js": "", "lib/a.d.ts": "", "lib/deep/b.js": ""}
+        self.assertEqual(self.stages(fast.NPM, files), {"package.json": "install", "lib/a.js": "import", "lib/a.d.ts": "code", "lib/deep/b.js": "code"})
+
+    def test_compiled_python_is_never_read_and_machine_code_is_counted(self):
+        (self.tmp / "wheel").mkdir()
+        (self.tmp / "sdist").mkdir()
+        written = [("wheel/a.cpython-314.pyc", 1), ("sdist/b.pyc", 1), ("wheel/tool", 4), ("wheel/text", 4)]
+        for (name, _), data in zip(written, (b"x", b"x", b"\x7fELF", b"text")):
+            (self.tmp / name).write_bytes(data)
+        beside = reader.Fetched("u", 1, {}, self.tmp, written, [], ("wheel", "sdist"))
+        self.assertEqual(beside.partial, [("wheel/a.cpython-314.pyc", "compiled Python")])
+        self.assertEqual(beside.opaque, ["wheel/a.cpython-314.pyc", "sdist/b.pyc", "wheel/tool"])
+        self.assertEqual(len(dataclasses.replace(beside, parts=()).partial), 2)
 
 
 ODD = ["\ud800", "\0", "", 0, -1, 1.5, True, None, [], {}, [[]], ["x"], {"a": 1}, "https://[", "https://registry.npmjs.org/\n", 10 ** 400]
@@ -1018,6 +1131,11 @@ class OneZip(Base):
         written, refused = reader.unpack(data, "pad-1.0-py3-none-any.whl", dest)
         self.assertEqual(refused, [])
         return [name for name, _ in written]
+
+    def test_a_stored_member_has_one_size(self):   # D-242: zipfile returns the first 9 bytes and checks only them
+        for name, data in ((b"pad/a.py", b"good = 1\n"), (b"pad/", b"")):
+            with self.subTest(name=name), self.assertRaisesRegex(reader.ReaderError, "another way"):
+                self.whole(zip_file([zip_entry(name, data, packed=data + b"evil = 1\n")]))
 
     def test_a_wheel_of_two_readings_is_not_read(self):
         stream = zlib.compressobj(wbits=-15)

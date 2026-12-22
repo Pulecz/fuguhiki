@@ -582,8 +582,8 @@ def _packages(args, base, head, claude="claude", wrap=None):
         stop = " (stop, D-193)" if row["stop"] else ""
         flag = f"; FLAGGED{stop}, finding {row['finding_id']}" if row["flagged"] else ""
         say(f"  package {row['part']}/{row['parts']} {row['registry']}: {row['status']} {row['verdict']}{flag}; "
-              f"{row['files']} file(s), {row['refused']} refused, {row['others']} other file(s) of the version not "
-              f"read; {row['tool_calls']} tool calls, "
+              f"{row['files']} file(s), {row['refused']} refused, {row['opaque']} compiled or packed that no model reads, "
+              f"{row['others']} other file(s) of the version not read; {row['tool_calls']} tool calls, "
               f"{row['reads_outside']} outside the copy; {invoke.token_line(row.get('tokens'))}")
         for reason in row["reasons"]:
             say(f"    {reason}")

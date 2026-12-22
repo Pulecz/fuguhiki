@@ -29,6 +29,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import unicodedata
 import zlib
 import urllib.error
 import urllib.parse
@@ -144,8 +145,27 @@ class Fetched:
 
     @property
     def partial(self):
-        """Members left out that may hold code: anything but a link in an npm package, which npm drops too."""
-        return [(name, why) for name, why in self.refused if why != LINK]
+        """What may hold code and cannot be read: a member left out, but for a link in an npm package, which npm drops too;
+        and compiled Python in the archive that is installed, which Python runs instead of its source (D-242)."""
+        return [(name, why) for name, why in self.refused if why != LINK] + [
+            (path, "compiled Python") for path, _ in self.written if path.endswith(".pyc") and _installed(path, self.parts)]
+
+    @property
+    def opaque(self):
+        """The files of machine code, and archives inside the archive. Honest packages are full of them and no model reads
+        them: counted, never a reason for NOT READ (D-242)."""
+        return [path for path, _ in self.written if path.endswith((".pyc", ".pyd", ".dll", ".exe"))
+                or _head(self.tree / path) in (b"\x7fELF", b"\0asm", b"PK\3\4")]
+
+
+def _head(path):
+    with open(path, "rb") as f:
+        return f.read(4)
+
+
+def _installed(path, parts):
+    """Whether a file is in the archive that uv and pip install: the wheel, where a version has one."""
+    return not parts or path.startswith("wheel/")
 
 
 @dataclasses.dataclass
@@ -485,6 +505,8 @@ def _one_zip(data, z):
             end = after
         elif (crc, packed, size) != real:
             return False
+        if method == zipfile.ZIP_STORED and info.compress_size != info.file_size:   # zipfile returns the first part only
+            return False
         if method == zipfile.ZIP_DEFLATED and not _fills(data[start:start + info.compress_size], info.file_size):
             return False
         at = end
@@ -716,11 +738,6 @@ def _fetch_into(tree, meta, pinned):
             files, left = unpack(data, archive["filename"], tree / part, npm="integrity" in archive)
         except ReaderError as exc:
             return None, f"cannot be unpacked: {exc}"
-        if "integrity" in archive:
-            try:
-                run_order(fast.NPM, tree / part, files)   # each manifest npm reads must be readable here
-            except ReaderError as exc:
-                return None, str(exc)
         size += len(data)
         refused += left
         for path, n in files:
@@ -732,12 +749,18 @@ def _fetch_into(tree, meta, pinned):
             held.setdefault(digest, []).append(path)
             written.append((posixpath.join(part, path), n))
     parts = tuple(a["part"] for a in meta["archives"] if a["part"])
+    try:   # each manifest npm or a build reads must be readable here; later it would end the run (D-240)
+        run_order(fast.NPM if "integrity" in meta["archives"][0] else fast.PYPI, tree, written, parts)
+    except ReaderError as exc:
+        return None, str(exc)
     return Fetched(meta["archives"][0]["url"], size, meta["facts"], tree, written, refused, parts, meta["others"]), "read"
 
 
 # --- the call -------------------------------------------------------------------------------------------------------
 
 HOOKS_MAX = 10_000
+RUNNER = re.compile(r"npm|yarn|bun|npx|run-[sp]\b|--run\b")   # what runs the other scripts of a package.json; pnpm is one
+WORD = re.compile(r"[^\s\"'`;&|()<>=]+")   # of a shell command
 BUNDLED = re.compile(r"(?:node_modules/(?:@[^/]+/)?[^/]+/)+package\.json")   # npm runs a bundled package's hooks too
 NODE_TRIES = ("", ".js", ".json", ".node", ".cjs", ".mjs", "/package.json", "/index.js", "/index.json", "/index.node")
 
@@ -753,6 +776,9 @@ def _manifest(tree, path="package.json"):
         raise ReaderError(f"package.json cannot be read ({type(exc).__name__})") from None
     scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
     hooks = " ".join(str(scripts.get(k, "")) for k in ("preinstall", "install", "postinstall", "prepare"))
+    others = scripts.keys() - {"preinstall", "install", "postinstall", "prepare"}
+    if RUNNER.search(hooks) or others & set(WORD.findall(hooks)):   # `npm run x` runs prex, x, postx; `npm t` "test" (D-242)
+        hooks = " ".join(map(str, scripts.values()))
     if len(hooks) > HOOKS_MAX:
         raise ReaderError(f"install scripts of more than {HOOKS_MAX:,} characters")
     return pkg, hooks
@@ -776,8 +802,67 @@ def _node_files(entry, sizes):
         [name for name in ("index.js", "index.json", "index.node") if name in sizes]
 
 
-# what a wheel holds here is installed as if it stood at the top (D-240)
-BESIDE = re.compile(r"^[^/]+\.data/(?:purelib|platlib|data/lib/python\d[^/]*/site-packages)/")
+def _rooted(entry):
+    """A `bin` path as npm reads it: `/x` and `../x` are x in the package (D-242)."""
+    return posixpath.normpath("/" + str(entry)).lstrip("/")
+
+
+# what a wheel holds here is installed as if it stood at the top (D-240); in a venv lib64 is a link to lib
+BESIDE = re.compile(r"^[^/]+\.data/(?:purelib|platlib|data/lib(?:64)?/python\d[^/]*/site-packages)/")
+# the rest of its data goes over the environment itself: `bin/` and `pyvenv.cfg` too. Only these places run nothing.
+INERT = re.compile(r"^[^/]+\.data/(?:headers|data/(?:share|etc|include))/")
+SOURCES = (".py", ".js", ".mjs", ".cjs", ".ts", ".sh")
+STARTUP = (".pth", ".start")   # read each time Python starts; .start since Python 3.15 (PEP 829)
+BUILDS = ("setup.py", "setup.cfg", "pyproject.toml", "hatch_build.py", "meson.build", "CMakeLists.txt", "build.rs")
+ASIDE = re.compile(r"(?:tests?|docs?|examples?|benchmarks?)/")
+BUILD_STEPS = 30
+BUILD_MAX = 2_000_000   # characters; their words are held in memory
+
+
+def _named(tree, paths, sizes):
+    """The text of files that name what runs next."""
+    if sum(sizes[path] for path in paths) > BUILD_MAX:
+        raise ReaderError(f"build files of more than {BUILD_MAX:,} characters (D-242)")
+    return "\n".join((tree / path).read_text(encoding="utf-8", errors="replace") for path in paths)
+
+
+def _words(text):
+    return set(re.findall(r"\w+", text)) | set(re.findall(r"\w+", unicodedata.normalize("NFKC", text)))   # as Python does
+
+
+def _python_first(tree, sizes, parts):
+    """{path: stage} of what runs first and has no fixed name, in the archive that gets installed (D-242). A file is taken
+    as named when each part of its path is a word in what names it: `tools.cmd.B`, `from tools import cmd` and a
+    `backend-path` all name tools/cmd.py, and nothing here has to read them as Python or a build tool would."""
+    files = {path: BESIDE.sub("", path.removeprefix("wheel/") if parts else path) for path in sizes if _installed(path, parts)}
+    stage, packages = {}, {posixpath.dirname(inner) for inner in files.values() if posixpath.basename(inner) == "__init__.py"}
+    code = {}
+    for path, inner in files.items():
+        if ".data/" in inner and re.match(r"[^/]+\.data/", inner) and not INERT.match(inner):
+            stage[path] = "install" if inner.endswith("/pyvenv.cfg") else "command"
+        if not inner.endswith((".py", ".sh", ".rs", ".build", ".cmake", "/CMakeLists.txt")):
+            continue
+        code[path] = _words(posixpath.splitext(inner)[0]) - {"__init__"}
+        above = list(itertools.accumulate(posixpath.dirname(inner).split("/"), posixpath.join))
+        first = next((folder for folder in above if folder in packages), None)
+        if inner.endswith(".py") and not ASIDE.match(inner.removeprefix("src/")) and ".data/" not in inner and (
+                first is None or inner == first + "/__init__.py"):   # no `__init__` above it runs before it
+            stage[path] = "import"
+
+    words = _words(_named(tree, [path for path in files if posixpath.basename(path) == "entry_points.txt"], sizes))
+    for path, its in code.items():
+        if its and its <= words:
+            stage.setdefault(path, "command")
+    new, words = [path for path, inner in files.items() if inner in BUILDS or "/" not in inner and inner.endswith(STARTUP)], set()
+    stage.update(dict.fromkeys(new, "install"))
+    for _ in range(BUILD_STEPS):   # what a build runs may name the next file
+        words |= _words(_named(tree, new, sizes))
+        new = [path for path, its in code.items() if its and its <= words and stage.get(path) != "install"
+               and not (stage.get(path) == "import" and path.endswith("/__init__.py"))]   # every build names its package
+        if not new:
+            return stage
+        stage.update(dict.fromkeys(new, "install"))
+    raise ReaderError(f"a build of more than {BUILD_STEPS} steps (D-242)")
 
 
 def run_order(registry, tree, written, parts=()):
@@ -791,15 +876,24 @@ def run_order(registry, tree, written, parts=()):
         for manifest in [path for path in sizes if path == "package.json" or BUNDLED.fullmatch(path)]:
             base = manifest.removesuffix("package.json")
             stage[manifest] = "install"
-            if base + "binding.gyp" in sizes:   # with it npm runs `node-gyp rebuild` though no script says so
-                stage[base + "binding.gyp"] = "install"
-            for word in re.findall(r"[^\s\"'`;&|()<>=]+", _manifest(tree, manifest)[1]):
+            for word in WORD.findall(_manifest(tree, manifest)[1]):
                 stage.update(dict.fromkeys(_node_files(base + word, sizes), "install"))
+        built = [path.removesuffix("binding.gyp") for path in sizes if posixpath.basename(path) == "binding.gyp"
+                 and path.removesuffix("binding.gyp") + "package.json" in stage]
+        gyps = {path: max(above, key=len) for path in sizes if path.endswith((".gyp", ".gypi"))
+                and (above := [base for base in built if path.startswith(base)])}
+        _named(tree, gyps, sizes)   # their size together
+        for gyp, base in gyps.items():   # with a binding.gyp npm runs `node-gyp rebuild` though no script says so
+            stage[gyp] = "install"
+            for word in set(WORD.findall(_named(tree, [gyp], sizes))):   # an action runs a script; C sources are compiled
+                stage.update((path, "install") for folder in {base, posixpath.dirname(gyp) + "/"}
+                             for path in _node_files(folder + word, sizes) if path.endswith(SOURCES))
         entries = [pkg.get("main") or "index.js"]
         if not _node_files(entries[0], sizes):
             entries.append("index.js")   # node's own fallback
         exports = pkg.get("exports")
         entries += [v for v in _strings(exports) if v.startswith("./")]   # a pattern names no file: `code`, as before
+        entries += _strings([pkg.get("module"), pkg.get("browser")])   # what a bundler takes instead of `main`
         for entry in entries:
             for path in _node_files(entry, sizes):
                 stage.setdefault(path, "import")
@@ -810,20 +904,32 @@ def run_order(registry, tree, written, parts=()):
                             stage.setdefault(found, "import")
         bins = pkg.get("bin")
         for entry in bins.values() if isinstance(bins, dict) else [bins] if bins else []:
-            for path in _node_files(entry, sizes):
+            for path in _node_files(_rooted(entry), sizes):
                 stage.setdefault(path, "command")
+        folders = pkg.get("directories")
+        if isinstance(folders, dict) and folders.get("bin"):   # each file in it is a command
+            top = _rooted(folders["bin"])
+            stage.update((path, "command") for path in sizes if path not in stage and (not top or path.startswith(top + "/")))
+        code = [path for path in sizes if path.endswith(SOURCES) and not path.endswith((".d.ts", ".d.mts", ".d.cts"))]
+        if code and not {"import", "command"} & set(stage.values()):   # no way in: the project names a file itself
+            top = min(path.count("/") for path in code)
+            for path in code:
+                if path.count("/") == top:
+                    stage.setdefault(path, "import")
+    else:
+        stage = _python_first(tree, sizes, parts)
     for path in sizes:
         base = posixpath.basename(path)
         inner = BESIDE.sub("", path.split("/", 1)[1] if parts else path)
         if registry == fast.PYPI and (base in ("setup.py", "pyproject.toml", "setup.cfg") and "/" not in inner
-                                      or base.endswith(".pth")):
+                                      or base.endswith(STARTUP)):
             stage.setdefault(path, "install")
         elif registry == fast.PYPI and (base == "__init__.py" and inner.count("/") <= 2
                                         or inner.endswith(".py") and "/" not in inner):   # six is one file, six.py
             stage.setdefault(path, "import")
-        elif base in ("__main__.py", "entry_points.txt") or ".data/scripts/" in inner:
+        elif base in ("__main__.py", "entry_points.txt"):
             stage.setdefault(path, "command")
-        elif base.endswith((".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".node", ".so", ".exe", ".dll")):
+        elif base.endswith((*SOURCES, ".node", ".so", ".exe", ".dll")):
             stage.setdefault(path, "code")
         else:
             stage.setdefault(path, "data")
@@ -924,7 +1030,7 @@ def judge(outcome, events, tree, first=(), partial=0):
             ("the model could not read what runs", verdict == "INCONCLUSIVE"),
             (f"{verdict} without evidence found in the files", verdict in FLAGGING),
             (f"{len(unread)} file(s) that run first left unread", unread),
-            (f"{partial} archive member(s) that may hold code not unpacked", partial)) if holds]
+            (f"{partial} file(s) that may hold code and cannot be read", partial)) if holds]
     status = invoke.INCONCLUSIVE if reasons else outcome.status
     return Reading(status, str(verdict), stop, flagged, findings, note, outcome, reasons)
 
@@ -1000,6 +1106,7 @@ def run(st, prof, base, head, model, timeout=TIMEOUT, claude="claude", wrap=revi
             else:
                 raw = st.review_dir(prof.name) / f"reader-{run_id}-{i}.events.json"
                 try:
+                    opaque = len(fetched.opaque)
                     reading = read_one(pkg, fetched, model, raw, claude=claude, timeout=timeout, wrap=wrap)
                 finally:
                     cleanup.remove_tree(fetched.tree)
@@ -1009,7 +1116,8 @@ def run(st, prof, base, head, model, timeout=TIMEOUT, claude="claude", wrap=revi
                 outcome = reading.outcome
                 row.update(status=reading.status, verdict=reading.verdict, stop=reading.stop, flagged=reading.flagged,
                            reasons=outcome.reasons + reading.reasons, others=fetched.others,
-                           quoted=len(reading.findings), files=len(fetched.written), refused=len(fetched.refused), archive_bytes=fetched.archive_bytes, tokens=outcome.tokens,
+                           quoted=len(reading.findings), files=len(fetched.written), refused=len(fetched.refused), opaque=opaque,
+                           archive_bytes=fetched.archive_bytes, tokens=outcome.tokens,
                            tool_calls=len(outcome.tool_calls), reads_outside=review.outside(outcome.tool_calls),
                            raw=raw.name)
             row.update(when=review._now(), seconds=round(time.monotonic() - started))

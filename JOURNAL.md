@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0009 | 2026-12-22 | What runs first, by experiment | this commit | D-242 |
 | 0008 | 2026-12-22 | Odd data stops one package, and a wheel has one reading | this commit | D-240, D-241 |
 | 0007 | 2026-12-22 | Compared whole | this commit | D-239 |
 | 0006 | 2026-12-22 | The raw headers | this commit | D-238 |

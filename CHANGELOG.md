@@ -45,6 +45,11 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
     `.data/purelib` read like any other code that runs on import.
   - `own fast` stops the commit and names the package when a name or a registry's answer cannot be read.
   - A package's description and file names are cut in the prompt, so no package makes a call large (T-153, D-241).
+- The review of these found 2 more, and a test of every way a package runs code found the rest (T-154, D-242, journal
+  0193). What a user notices:
+  - `own review --packages` demands that more files are read: what an entry point, a build file or another npm script
+    names, and what a wheel installs over the environment. A package with compiled Python (`.pyc`) is never called OK.
+  - Each package's line counts the compiled and packed files that no model reads.
   - A model's answer that lacks the shape it was asked for is an ERROR.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
