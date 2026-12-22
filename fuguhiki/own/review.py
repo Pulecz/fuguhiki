@@ -525,18 +525,22 @@ def judge(outcome, over, tree=None, elsewhere=(), scope=None):
 
 
 def read_whole(outcome, name, tree):
-    """True when the Read tool returned every line of `name`, in one read or in several (D-231)."""
-    seen = set()
-    for path, numbers in outcome.lines_read.items():
+    """True when the Read tool returned every line of `name` as the file holds it, in one read or in several (D-231). A line
+    that came back cut short or changed was not read: a file of one long line could hide code behind the cut (D-245)."""
+    seen = {}
+    for path, lines in outcome.lines_read.items():
         if _relative(path) == name:
-            seen |= numbers
+            seen |= lines
+    if tree is None:
+        return bool(seen)
     try:
-        lines = (tree / name).read_bytes().count(b"\n") + 1 if tree is not None else 1
-        if tree is not None and (tree / name).read_bytes().endswith(b"\n"):
-            lines -= 1
+        lines = (tree / name).read_bytes().decode(errors="replace").removeprefix("\ufeff").split("\n")
     except OSError:
         return False   # not in the copy, so nobody read it
-    return bool(seen or not lines) and seen >= set(range(1, lines + 1))
+    if not lines[-1]:
+        lines.pop()
+    return all(n in seen and seen[n].removeprefix("\ufeff").rstrip("\r") == line.rstrip("\r")
+               for n, line in enumerate(lines, 1))
 
 
 def in_copy(path):

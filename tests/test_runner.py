@@ -11,6 +11,8 @@ import unittest
 
 from fuguhiki import gitrange, invoke, packs, report, runner
 
+invoke.guard = lambda claude: ""   # the stubs here are no real CLI; test_invoke tests the guard (D-246)
+
 PACK = packs.load("nai")
 MODEL = "claude-haiku-5-5"
 

@@ -16,6 +16,9 @@ it. An empty report never means "safe". Cite a result no more strongly than that
 - It never merges or pushes anything.
 - It never lets a model's verdict clear a flag that a deterministic rule raised.
 - It never shows the reviewer the author's "tests pass" claims: no CLAUDE.md, DESIGN, journal or commit message.
+- It never lets audited text attach a file. The `claude` command line adds a file to its request when a prompt names it
+  with an @; fuguhiki switches that off, and before the first call of each run it checks, without a model call, that the
+  installed `claude` obeys.
 - It never calls a model on a timer. Every review is started by hand, and `--plan` shows its size in tokens
   first, calling nothing.
 
@@ -27,6 +30,19 @@ it. An empty report never means "safe". Cite a result no more strongly than that
 - **Changes you did not write.** `audit` reviews an upstream commit range behind a deterministic prefilter and
   writes a draft report. `pr` reviews a stranger's pull request in fuguhiki's own mirror before anyone reads or runs
   it.
+
+### New dependencies
+`own review --packages` reads each npm or PyPI package that a commit range adds to a lockfile. It is read as data in the
+sandbox; nothing of it is installed or run.
+- **What it says:** how many of the package's files were read whole, in part and not at all. It never says that a package
+  is safe. It exits 0 only when every file was read and nothing was found, 3 when something was left unread, 1 for a flag.
+- **How much is read:** the model gets the whole text of a package of up to 200 KB. A larger one it reads with read-only
+  tools and seldom to the end. Nobody looks into compiled files; they are counted.
+- **Measured** on 2026-12-22 with Claude Fable 5.2, one call a package: 10 of 10 malicious packages from Datadog's dataset
+  were flagged, and 0 of 10 well-known harmless ones. In 8 of the 10 the model's own safeguards stopped the call,
+  which counts as a flag. Those samples are small and hide little. An earlier version missed one of three malicious
+  packages that were live on npm and PyPI.
+- **Not covered:** Rust crates and Go modules (named in the output), and every other registry.
 
 In the own mode, findings, raw model output and run logs stay in `~/.local/state/fuguhiki/own/`, and the terminal
 shows statuses, counts and finding ids, never finding text. The other mode writes its report where `--out` says.
@@ -48,8 +64,8 @@ reports on the 6 commits without a plant, grouped by file and kind; each was rea
 - Sonnet 5.5 and Opus 5.5 were measured before two of the plants were replaced by more serious ones.
 - The set was made and the reports were read by Claude models too.
 - Claude Opus 5.6 reviewed the whole of fuguhiki before its first release and reported about 80 weaknesses, some
-  of them twice. The reviews of the fixes reported 66 more. Each was fixed with a test, or declined with the
-  reason written in `DESIGN.md` (D-229 to D-244). Until then fuguhiki had only reviewed other projects.
+  of them twice. The reviews of the fixes reported 73 more. Each was fixed with a test, or declined with the
+  reason written in `DESIGN.md` (D-229 to D-246). Until then fuguhiki had only reviewed other projects.
 - Not measured: every other model, Claude Sonnet 5.6 and Claude Haiku 5.5 among them. `--model` accepts them; nothing
   here says how well they review.
 

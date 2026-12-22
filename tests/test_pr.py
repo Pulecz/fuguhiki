@@ -13,7 +13,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-from fuguhiki import cli, gitrange, packs, pr, prefilter, report
+from fuguhiki import cli, gitrange, invoke, packs, pr, prefilter, report
+
+invoke.guard = lambda claude: ""   # the stubs here are no real CLI; test_invoke tests the guard (D-246)
 
 ENV = {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",

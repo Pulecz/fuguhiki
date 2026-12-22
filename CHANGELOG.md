@@ -29,7 +29,7 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
   - `own review` shows a script full of control bytes instead of calling it a binary.
 - The review of these found 13 more, fixed the same way (T-148, D-236, journal 0185). What a user notices:
   - `own review --packages` says NOT READ for a package whose archive or `package.json` two programs could read in two
-    ways, and for a version with two files that fit this machine equally well.
+    ways (the `package.json` half ended with D-245), and for a version with two files that fit this machine equally well.
   - `own fast` blocks a PyPI address with anything after the file's name, and names an npm archive taken from the disk.
 - The review of those found 4 more (T-149, D-237, journal 0186). What a user notices:
   - `own review --packages` says NOT READ for a tar with a header that npm and Python may read differently.
@@ -46,20 +46,20 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
   - `own fast` stops the commit and names the package when a name or a registry's answer cannot be read.
   - A package's description and file names are cut in the prompt, so no package makes a call large (T-153, D-241).
   - A model's answer that lacks the shape it was asked for is an ERROR.
-- The review of these found 2 more, and a test of every way a package runs code found the rest (T-154, D-242, journal
-  0193). What a user notices:
-  - `own review --packages` demands that more files are read: what an entry point, a build file or another npm script
-    names, and what a wheel installs over the environment. A package with compiled Python (`.pyc`) is never called OK.
-  - Each package's line counts the compiled and packed files that nobody checked.
-- The review of that found 5 more, all about packages built from source (T-155, D-243, journal 0194). What a user notices:
-  - `own review --packages` demands that every source file of a package without a fitting wheel is opened, and that
-    what its build names is read whole. Such a package costs more tokens. The same holds for an npm package whose install
-    script builds something.
-- The review of that found 6 more (T-156, D-244, journal 0195). What a user notices:
-  - `own review --packages` follows an npm install script only when it is one plain `node FILE`. After any other, or when the
-    script starts other programs, every file of the package must be opened. A large package of that kind, such as nx or
-    cypress, may end as not OK because the model did not open them all; the output says how many were left.
-  - What a `.pth` file or a `sitecustomize` loads at each start of Python must be opened too.
+- Three more reviews found ways around the rule for what a package runs first (T-154 to T-156, D-242 to D-244, journals
+  0193 to 0195). That rule is gone (T-158, D-245, journal 0196). What a user notices:
+  - `own review --packages` never says that a package is OK. It says how many of its files were read whole, in part, are not
+    text or were left out, and exits 0 only when every file was read and nothing was found; 3 when none is flagged but
+    something was not read or was remarked on; 1 for a flag or a package that could not be read.
+  - The model gets the whole text of a package of up to 200 KB. Of a larger one it gets the list of files and reads itself.
+  - A second run counts what the first one left unread or flagged, so it never looks better than the first.
+  - A package whose `package.json` does not parse is read like any other.
+- A file counts as read only when each of its lines came back as the file has it; a long line that the Read tool cuts
+  short no longer passes. This holds for `own review` too (D-245).
+- Text under review cannot attach a file any more (T-159, D-246, journal 0196). The `claude` command line puts a file into
+  its request when the prompt names it with an @, any file the user can read, so a stranger's diff or package could have
+  chosen one. fuguhiki switches that off in every mode, and asks the installed `claude` before the first call of each run,
+  without a model call; when it still attaches, nothing is sent.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
   asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's

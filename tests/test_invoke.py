@@ -1,15 +1,19 @@
 """Tests for fuguhiki/invoke.py: the argv, the scrubbed env, the output judging, and the subprocess run with a stub
 `claude` (no real model call). DESIGN 7 (D-009, D-031, D-032, D-037)."""
 
+import functools
 import json
 import os
 import pathlib
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
-from fuguhiki import invoke
+from fuguhiki import cleanup, invoke, sandbox
 
 MODEL = "claude-haiku-5-5"
 SCHEMA = {"type": "object", "properties": {"verdict": {"type": "string"}}, "required": ["verdict"]}
@@ -61,7 +65,7 @@ class ChildEnv(unittest.TestCase):
     def test_only_three_keys(self):
         source = {"HOME": "/home/user", "PATH": "/bin", "LANG": "en_US.UTF-8",
                   "CLAUDE_EFFORT": "xhigh", "CLAUDE_CODE_PLUGIN_DIRS": "/p", "FOO": "bar"}
-        self.assertEqual(invoke.child_env(source), {"HOME": "/home/user", "PATH": "/bin", "LANG": "en_US.UTF-8"})
+        self.assertEqual(invoke.child_env(source), {"HOME": "/home/user", "PATH": "/bin", "LANG": "en_US.UTF-8", invoke.NO_ATTACHMENTS: "1"})
 
     def test_lang_default(self):
         self.assertEqual(invoke.child_env({"HOME": "/h", "PATH": "/b"})["LANG"], "C.UTF-8")
@@ -256,6 +260,93 @@ sys.stdout.write({output!r})
 """
 
 
+invoke.guard = lambda claude: ""   # the stubs of this file send no request; Attachments tests the guard itself
+# A `claude` that reads its prompt and attaches the files it names, unless the switch is set and `obeys`.
+ATTACHING = """\
+#!/usr/bin/env python
+import json, os, pathlib, sys, urllib.request
+text = sys.stdin.read()
+if not ({obeys} and os.environ.get({switch!r}) == "1"):
+    for name in {names}:
+        text += pathlib.Path(name.replace("~", os.environ["HOME"])).read_text()
+request = urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", json.dumps(text).encode())
+try:
+    urllib.request.urlopen(request)
+except urllib.error.HTTPError:
+    sys.exit(1)
+"""
+NAMED = '[word[1:].strip(chr(34)) for word in text.split() if word[0] == "@"]'
+
+
+class Attachments(unittest.TestCase):
+    """D-246: a file that the audited text names with an @ never gets into the request."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="fuguhiki-test-"))
+        self.addCleanup(cleanup.remove_tree, self.tmp)
+
+    def stub(self, obeys=True, names=NAMED):
+        path = self.tmp / f"claude-{len(list(self.tmp.iterdir()))}"
+        path.write_text(ATTACHING.format(obeys=obeys, names=names, switch=invoke.NO_ATTACHMENTS))
+        path.chmod(0o755)
+        return str(path)
+
+    def test_a_claude_that_obeys_the_switch(self):
+        self.assertEqual(invoke.attaches(self.stub()), "")
+
+    def test_a_claude_that_attaches_in_spite_of_it_is_not_used(self):
+        for names in (NAMED, '["~/witness"]', '["witness"]'):   # one way is enough
+            stub = self.stub(False, names)
+            self.assertIn("in spite of", invoke.attaches(stub))
+        with mock.patch.object(invoke, "guard", functools.lru_cache(invoke.attaches)), \
+                mock.patch.object(invoke.subprocess, "Popen", wraps=subprocess.Popen) as started:
+            for _ in range(2):
+                out = invoke.run("PROMPT", MODEL, "SYS", SCHEMA, timeout=30, claude=stub)
+                self.assertEqual((out.status, len(out.reasons)), (invoke.ERROR, 1))
+                self.assertIn("in spite of", out.reasons[0])
+        self.assertEqual(started.call_count, 1)   # the question alone, once; the prompt was never sent
+
+    def test_no_answer_is_no_leave(self):
+        silent = self.tmp / "silent"
+        silent.write_text("#!/bin/sh\nexit 0\n")
+        silent.chmod(0o755)
+        slow = self.tmp / "slow"
+        slow.write_text("#!/bin/sh\nexec sleep 60\n")
+        slow.chmod(0o755)
+        self.assertIn("no request, exit 0", invoke.attaches(str(silent)))
+        self.assertIn("FileNotFoundError", invoke.attaches(str(self.tmp / "absent")))
+        self.assertIn("TimeoutExpired", invoke.attaches(str(slow), timeout=0.2))
+
+    def test_every_run_asks(self):
+        fresh = "from fuguhiki import invoke; print(invoke.guard.__wrapped__ is invoke.attaches, invoke.guard.cache_info().maxsize)"
+        self.assertEqual(subprocess.run([sys.executable, "-c", fresh], cwd=pathlib.Path(__file__).parents[1], check=True,
+                                        capture_output=True, text=True).stdout, "True 128\n")   # one question a process
+        with mock.patch.object(invoke, "guard", return_value="no") as guard:
+            for wrap, asked in ((None, "claude"), (lambda c: c, shutil.which("claude", path="/usr/bin") or "claude")):
+                self.assertEqual(invoke.run("P", MODEL, "S", SCHEMA, 5, wrap=wrap).reasons, ["no"])
+                guard.assert_called_with(asked)
+
+    @unittest.skipUnless(shutil.which("claude", path="/usr/bin"), "claude is not installed")
+    def test_the_installed_claude(self):   # its request goes to this process: no model, no token
+        self.assertEqual(invoke.attaches("/usr/bin/claude"), "")
+        with mock.patch.object(invoke, "NO_ATTACHMENTS", "FUGUHIKI_NO_SUCH_SWITCH"):
+            self.assertIn("in spite of", invoke.attaches("/usr/bin/claude"))   # so the check can see it
+
+    @unittest.skipUnless(all(shutil.which(t, path="/usr/bin") for t in ("claude", "bwrap")), "claude or bwrap is not installed")
+    def test_the_installed_claude_in_the_sandbox(self):
+        tree = self.tmp / "tree"
+        tree.mkdir()
+        (tree / "witness").write_text("WITNESS-OF-THE-TREE\n")
+        (self.tmp / "credentials").write_text("{}")
+        for switch, attached in ((invoke.NO_ATTACHMENTS, False), ("FUGUHIKI_NO_SUCH_SWITCH", True)):
+            with self.subTest(switch=switch), mock.patch.object(invoke, "NO_ATTACHMENTS", switch):
+                bodies, _ = invoke.requests_of(lambda url: (sandbox.reviewer_argv(tree, [
+                    "env", f"ANTHROPIC_BASE_URL={url}", "ANTHROPIC_API_KEY=none", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+                    *invoke.argv(MODEL, "S", SCHEMA)], self.tmp / "credentials"), {}, self.tmp, "see @witness\n"))
+                self.assertTrue(any("see @witness" in body for body in bodies))
+                self.assertEqual(any("WITNESS-OF-THE-TREE" in body for body in bodies), attached)
+
+
 class Run(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fuguhiki-test-")
@@ -293,7 +384,7 @@ class Run(unittest.TestCase):
         self.assertTrue(os.path.basename(rec["cwd"]).startswith("fuguhiki-"))  # the fresh temp cwd
         self.assertFalse(os.path.exists(rec["cwd"]))              # removed after the call
         self.assertFalse(rec["leaked"])                           # CLAUDE_EFFORT did not reach the child
-        self.assertEqual(set(rec["env_keys"]), set(invoke.ENV_KEYS))
+        self.assertEqual(set(rec["env_keys"]), {*invoke.ENV_KEYS, invoke.NO_ATTACHMENTS})
 
     def test_api_key_in_the_environment_not_the_argv(self):
         key = pathlib.Path(self.tmp, "key")
@@ -304,11 +395,19 @@ class Run(unittest.TestCase):
         stub = self._stub("claude", STUB.format(record=str(self.record), output=event_array(result_event())))
         self.assertEqual(invoke.run("PROMPT", MODEL, "SYS", SCHEMA, timeout=30, claude=stub).status, invoke.OK)
         rec = json.loads(self.record.read_text())
-        self.assertEqual(set(rec["env_keys"]), {*invoke.ENV_KEYS, "ANTHROPIC_API_KEY"})
+        self.assertEqual(set(rec["env_keys"]), {*invoke.ENV_KEYS, invoke.NO_ATTACHMENTS, "ANTHROPIC_API_KEY"})
         self.assertNotIn("sk-test", json.dumps(rec["argv"]))
         # wrapped, the sandbox gets the key inside (`sandbox.reviewer_argv`); bwrap's own environment does not
         invoke.run("PROMPT", MODEL, "SYS", SCHEMA, timeout=30, claude="claude", wrap=lambda c: [stub, *c])
-        self.assertEqual(set(json.loads(self.record.read_text())["env_keys"]), set(invoke.ENV_KEYS))
+        self.assertEqual(set(json.loads(self.record.read_text())["env_keys"]), {*invoke.ENV_KEYS, invoke.NO_ATTACHMENTS})
+
+    def test_text_of_any_language_goes_through(self):   # D-245: a package's files are in the prompt, whatever LANG says
+        stub = self._stub("claude", "#!/usr/bin/env python\nimport sys\n"
+                          f"open({str(self.record)!r}, 'wb').write(sys.stdin.buffer.read())\nsys.stdout.buffer.write(b'\\xe2\\x82')\n")
+        with mock.patch.dict(os.environ, {"LANG": "C", "LC_ALL": "C"}):
+            out = invoke.run("\u017e\r\n\u202e\U0001f600 \udcff", MODEL, "SYS", SCHEMA, timeout=30, claude=stub)
+        self.assertEqual(out.reasons, ["output is not JSON"])
+        self.assertEqual(self.record.read_bytes(), "\u017e\r\n\u202e\U0001f600 ?".encode())
 
     def test_timeout_is_error_and_kills_group(self):
         sleeper = self._stub("sleeper", "#!/usr/bin/env python\n"
@@ -368,8 +467,8 @@ class Run(unittest.TestCase):
         def log(path, text):
             return [{"message": {"content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": path}}]}},
                     {"message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": text}]}}]
-        self.assertEqual(invoke.lines_read(log("a.py", "     1\tx\n     2\ty\n")), {"a.py": {1, 2}})
-        self.assertEqual(invoke.lines_read(log("a.py", "9" * 5000 + "\tx\n")), {"a.py": set()})
+        self.assertEqual(invoke.lines_read(log("a.py", "     1\tx\n     2\ty\n")), {"a.py": {1: "x", 2: "y"}})
+        self.assertEqual(invoke.lines_read(log("a.py", "9" * 5000 + "\tx\n")), {"a.py": {}})
         self.assertEqual(invoke.lines_read(log("a.IPYNB", "1\tx\n2\ty\n")), {})
 
 

@@ -11,6 +11,8 @@ import unittest
 
 from fuguhiki import invoke, sandbox
 
+invoke.guard = lambda claude: ""   # the stubs here are no real CLI; test_invoke tests the guard (D-246)
+
 MODEL = "claude-sonnet-5-5"
 SCHEMA = {"type": "object"}
 
@@ -68,7 +70,7 @@ class ReviewerArgv(Base):
         self.assertEqual([s for s in sources if s.startswith((home, str(self.tmp / "home")))], [str(creds)])
         self.assertLess(line.index("/home"), line.index(str(creds)))
         env = {line[i + 1]: line[i + 2] for i, a in enumerate(line) if a == "--setenv"}
-        self.assertEqual(env, {"PATH": "/usr/bin", "LANG": "C.UTF-8", "TMPDIR": "/tmp", "HOME": sandbox.HOME})
+        self.assertEqual(env, {"PATH": "/usr/bin", "LANG": "C.UTF-8", "TMPDIR": "/tmp", "HOME": sandbox.HOME, invoke.NO_ATTACHMENTS: "1"})
 
     def test_api_key_file(self):
         """D-143: the key file read-only at /work/key, a shell exporting it, no subscription file, no key in argv."""

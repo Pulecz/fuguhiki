@@ -549,25 +549,25 @@ def _reader_notes(notes):
 
 def _packages(args, base, head, claude="claude", wrap=None):
     """`own review --packages` (D-195): the added-package reader over a range. Counts, statuses, tokens and finding
-    ids out, never a package's name or a finding's text (D-065). 0 every package read and none flagged, 1 one flagged
-    or not read, 2 could not run."""
+    ids out, never a package's name or a finding's text (D-065). 0 every file of every added package read and nothing
+    found, 1 a package flagged or not read, 2 could not run, 3 none flagged, and something not read or remarked on (D-245)."""
     if base is None:
         say("fuguhiki: --packages reads what a range adds; use --range, not --whole (D-195)", file=sys.stderr)
         return 2
     try:
         st, prof = _profile_of(args)
         if args.plan:
-            todo, skipped, notes = reader.plan(st, prof, base, head)
+            todo, before, notes = reader.plan(st, prof, base, head)
             by = collections.Counter(p.registry for p in todo)
             say(f"{prof.name} {_span(base, head)}: {len(todo)} package(s) to read, one call each "
-                  f"({', '.join(f'{r} {n}' for r, n in sorted(by.items())) or 'none'}); {skipped} read before; "
+                  f"({', '.join(f'{r} {n}' for r, n in sorted(by.items())) or 'none'}); {before.count} read before; "
                   f"{sum(notes.values())} not read")
             _reader_notes(notes)
             m = review.measured(st, args.model, log=reader.LOG)
             say("  " + (review.size_line(m, len(todo), args.model) if m else
                           f"no logged reader call of {args.model}: the size is unknown until one is logged (D-191)"))
             return 0
-        rows, skipped, notes = reader.run(st, prof, base, head, args.model, timeout=args.timeout, claude=claude,
+        rows, before, notes = reader.run(st, prof, base, head, args.model, timeout=args.timeout, claude=claude,
                                           **({"wrap": wrap} if wrap else {}))
     except (store.StoreError, profile.ProfileError, reader.ReaderError, review.ReviewError, gitrange.GitError,
             sandbox.SandboxError) as exc:
@@ -579,20 +579,39 @@ def _packages(args, base, head, claude="claude", wrap=None):
         if row["status"] == reader.NOT_READ:
             say(f"  package {row['part']}/{row['parts']} {row['registry']}: NOT READ ({row['why'].split(':')[0]})")
             continue
-        stop = " (stop, D-193)" if row["stop"] else ""
-        flag = f"; FLAGGED{stop}, finding {row['finding_id']}" if row["flagged"] else ""
-        say(f"  package {row['part']}/{row['parts']} {row['registry']}: {row['status']} {row['verdict']}{flag}; "
-              f"{row['files']} file(s), {row['refused']} refused, {row['opaque']} compiled or packed that nobody checked, "
-              f"{row['others']} other file(s) of the version not read; {row['tool_calls']} tool calls, "
+        say(f"  package {row['part']}/{row['parts']} {row['registry']}: {_reading(row)}; {row['tool_calls']} tool calls, "
               f"{row['reads_outside']} outside the copy; {invoke.token_line(row.get('tokens'))}")
         for reason in row["reasons"]:
             say(f"    {reason}")
     _reader_notes(notes)
     flagged = sum(1 for r in rows if r["flagged"])
-    unread = [r for r in rows if r["status"] != invoke.OK and not r["flagged"]]
-    say(f"{prof.name} {_span(base, head)}: {len(rows)} package(s), {flagged} flagged, {len(unread)} not read or not "
-          f"OK, {skipped} read before; {invoke.token_line(total)}")
-    return 1 if flagged or unread else 0
+    unread = sum(1 for r in rows if r["status"] != invoke.OK and not r["flagged"])
+    clear = [r for r in rows if r["status"] == invoke.OK and not r["flagged"]]
+    part, remarks = sum(1 for r in clear if not r["complete"]), sum(1 for r in clear if r["quoted"])
+    say(f"{prof.name} {_span(base, head)}: {len(rows)} package(s), {flagged} flagged, {unread} not read, {part} read in part, "
+          f"{remarks} with a remark; {before.count} read before: {before.part} in part, {before.remarks} with a remark, "
+          f"{before.flagged} with an open finding; {invoke.token_line(total)}")
+    if flagged or unread or before.flagged:
+        return 1
+    if part or remarks or before.part or before.remarks or notes:
+        say("  none flagged; not everything was read, or a remark is left to look at (exit 3)")
+        return 3
+    return 0
+
+
+def _reading(row):
+    """What one package's call came to, as counts. "nothing found" never stands without how much was read (D-245)."""
+    if row["flagged"]:
+        return f"{row['status']} {row['verdict']}; FLAGGED{' (stop, D-193)' * row['stop']}, finding {row['finding_id']}"
+    said = f"{row['status']} {row['verdict']}"
+    if row["status"] == invoke.OK:
+        said = f"not flagged, {row['quoted']} remark(s) in {row['raw']}" if row["quoted"] else "nothing found"
+    if row["complete"]:
+        return f"{said}; all {row['files']} file(s) read"
+    more = [f"{row[key]} {words}" for key, words in (
+        ("part_read", "in part"), ("binary", "not text, so that nobody checked them"), ("missing", "left out of the copy"),
+        ("others", "in other archives of the version")) if row[key]]
+    return ", ".join([f"{said}; {row['whole']} of {row['files']} file(s) read whole", *more])
 
 
 def _fast(args):
@@ -792,13 +811,13 @@ def _sweep(args, claude="claude", wrap=None):
         item = items[-1]
         if item.uncovered and not item.note and item.base is not None:
             try:
-                todo, skipped, notes = reader.plan(st, prof, item.base, item.head)
+                todo, before, notes = reader.plan(st, prof, item.base, item.head)
             except (reader.ReaderError, review.ReviewError, gitrange.GitError) as exc:
                 say(f"  {prof.name}: cannot list the added packages: {exc}", file=sys.stderr)
                 rc = 1
                 continue
             if todo or notes:
-                say(f"    added packages: {len(todo)} to read, {skipped} read before, {sum(notes.values())} not read "
+                say(f"    added packages: {len(todo)} to read, {before.count} read before, {sum(notes.values())} not read "
                       f"(`own review --packages --range {item.base[:12]}..{item.head[:12]}`, D-195)")
     todo = [i for i in items if i.uncovered and not i.note]
     planned = sum(i.estimate for i in todo)

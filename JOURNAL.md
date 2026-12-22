@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0012 | 2026-12-22 | The package reader says what it read, and text cannot attach a file | this commit | D-245, D-246 |
 | 0011 | 2026-12-22 | An install script is followed only when it is plain | this commit | D-244 |
 | 0010 | 2026-12-22 | A build may run any file | this commit | D-243 |
 | 0009 | 2026-12-22 | What runs first, by experiment | this commit | D-242 |

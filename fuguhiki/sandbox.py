@@ -80,7 +80,7 @@ def reviewer_argv(tree, command, credentials=None, prototype=None, key_file=None
     else:
         argv += ["--bind", str(credentials), f"{HOME}/.claude/.credentials.json"]
     argv += ["--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "LANG", "C.UTF-8", "--setenv", "TMPDIR", "/tmp",
-             "--setenv", "HOME", HOME, "--", *command]
+             "--setenv", "HOME", HOME, "--setenv", invoke.NO_ATTACHMENTS, "1", "--", *command]
     return argv
 
 

@@ -1,7 +1,7 @@
 """The only place fuguhiki starts `claude` (DESIGN 7: D-009, D-031, D-032, D-036, D-037).
 
 One call is one stateless `claude -p` review: the prompt arrives on stdin, the rule pack is the system prompt, and
-the answer must match a JSON schema. The process runs from a fresh empty directory with a three-variable environment
+the answer must match a JSON schema. The process runs from a fresh empty directory with a four-variable environment
 and every configuration source turned off, so nothing from the audited tree or from the owner's own Claude setup can
 load (measured by S2). The output is judged, not trusted: it must be an event array whose final `result` event
 carries structured output billed on the model that was requested, or the unit is an ERROR, never a silent CLEAN
@@ -12,14 +12,19 @@ The billing path (D-143): the subscription, as always, unless `$XDG_CONFIG_HOME/
 never in an argv (S16).
 """
 import dataclasses
+import functools
+import http.server
 import json
 import os
 import pathlib
 import posixpath
 import re
+import secrets
+import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import tomllib
 
 from fuguhiki import cleanup
@@ -37,6 +42,8 @@ ISOLATION_FLAGS = ("--safe-mode", "--setting-sources", "", "--strict-mcp-config"
 # The environment the child keeps. An inherited CLAUDE_* variable would pull in the parent session's plugins, effort
 # level and messaging socket (S2), so only these three pass.
 ENV_KEYS = ("HOME", "PATH", "LANG")
+# And the one it is given: without it the CLI puts every file into the request that the prompt's text names with an @ (D-246).
+NO_ATTACHMENTS = "CLAUDE_CODE_DISABLE_ATTACHMENTS"
 
 # What a call consumed, from the result event's `usage` (D-101). On the subscription the run is bounded by tokens, not
 # money; on the API path (D-143) `total_cost_usd` is what the credits pay, as `claude` computes it.
@@ -56,7 +63,7 @@ class Outcome:
     notices: list = dataclasses.field(default_factory=list)
     tokens: dict | None = None
     tool_calls: list = dataclasses.field(default_factory=list)   # [name, path or pattern] per tool use, in order
-    lines_read: dict = dataclasses.field(default_factory=dict)   # {path: line numbers the Read tool returned} (D-231)
+    lines_read: dict = dataclasses.field(default_factory=dict)   # {path: {number: text} of the lines the Read tool returned} (D-231, D-245)
     paths_read: list = dataclasses.field(default_factory=list)   # what Read, Grep and Glob returned something of (D-234)
     withheld: int = 0   # findings in a safeguard-stopped call's output: counted, never stored (T-121, D-037)
 
@@ -167,13 +174,14 @@ def billing(config=None):
 
 
 def child_env(source=None, bill=None):
-    """HOME, PATH, LANG and nothing else (D-031); LANG falls back to C.UTF-8. On the API path, ANTHROPIC_API_KEY too
+    """HOME, PATH, LANG and NO_ATTACHMENTS, nothing else (D-031, D-246); LANG falls back to C.UTF-8. On the API path, ANTHROPIC_API_KEY too
     (D-143): in the environment, readable only by the owner, never in an argv."""
     source = os.environ if source is None else source
     for key in ("HOME", "PATH"):
         if not source.get(key):
             raise RuntimeError(f"cannot start claude without {key} in the environment")
-    env = {"HOME": source["HOME"], "PATH": source["PATH"], "LANG": source.get("LANG") or "C.UTF-8"}
+    env = {"HOME": source["HOME"], "PATH": source["PATH"], "LANG": source.get("LANG") or "C.UTF-8",
+           NO_ATTACHMENTS: "1"}
     if bill is not None and bill.path == API:
         env["ANTHROPIC_API_KEY"] = bill.key()
     return env
@@ -198,7 +206,7 @@ def tool_calls(events):
     return calls
 
 
-_NUMBERED = re.compile(r"^ *(\d{1,9})(?:\t|\u2192)", re.M)
+_NUMBERED = re.compile(r"^ *(\d{1,9})(?:\t|\u2192)(.*)", re.M)
 _UNNUMBERED = (".ipynb", ".pdf")   # Read shows these without numbers: one at the start of a line is the file's own
 
 
@@ -222,8 +230,8 @@ def paths_read(events):
 
 
 def lines_read(events):
-    """{path: set of line numbers} the Read tool returned: a call that failed returned none, and one that asked for the
-    first page returned that page only (D-231)."""
+    """{path: {line number: text}} the Read tool returned: a call that failed returned none, and one that asked for the
+    first page returned that page only (D-231). The text goes with it, since a line may come back cut short (D-245)."""
     asked, got = {}, {}
     for event in events:
         message = event.get("message") if isinstance(event, dict) else None
@@ -238,7 +246,7 @@ def lines_read(events):
                 text = part.get("content")
                 if isinstance(text, list):
                     text = "\n".join(str(p.get("text") or "") for p in text if isinstance(p, dict))
-                got.setdefault(asked[part["tool_use_id"]], set()).update(map(int, _NUMBERED.findall(str(text or ""))))
+                got.setdefault(asked[part["tool_use_id"]], {}).update((int(n), line) for n, line in _NUMBERED.findall(str(text or "")))
     return got
 
 
@@ -324,6 +332,59 @@ def _write_raw(path, text):
         handle.write(text or "")
 
 
+def requests_of(start, timeout=60):
+    """(bodies, exit code) of what a `claude` sends when its API is a server of this process: no model, no token, and nothing
+    leaves the machine. `start(url)` gives the command, its environment, its directory and its prompt."""
+    bodies = []
+
+    class Here(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            bodies.append(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode(errors="replace"))
+            self.send_error(400)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Here)
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()   # shutdown() waits that long
+    try:
+        command, env, cwd, prompt = start(f"http://127.0.0.1:{server.server_port}")
+        done = subprocess.run(command, input=prompt, env=env, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              encoding="utf-8", timeout=timeout)
+        return bodies, done.returncode
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def attaches(claude="claude", timeout=60):
+    """Why this `claude` cannot be used, or "" (D-246). The CLI attaches a file that the prompt's text names with an @: any
+    file the user can read, inside the audited tree or not, so whoever wrote the audited code would choose what is sent.
+    NO_ATTACHMENTS turns that off, and a later CLI may drop the switch without a word. So the installed one is asked, with
+    a prompt that names a file four ways and a request that goes to this process."""
+    home = tempfile.mkdtemp(prefix="fuguhiki-")
+    secret = secrets.token_hex(16)
+    try:
+        pathlib.Path(home, "witness").write_text(secret + "\n")
+        prompt = f"x @{home}/witness\n@~/witness\n * @witness\n@\"{home}/witness\"\n"
+        bodies, code = requests_of(lambda url: (
+            argv("claude-opus-5-6", "x", {"type": "object"}, claude=claude),
+            {**child_env({**os.environ, "HOME": home}), "ANTHROPIC_BASE_URL": url, "ANTHROPIC_API_KEY": "none",
+             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}, home, prompt), timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"cannot ask {claude} whether it attaches the files a prompt names (D-246): {type(exc).__name__}"
+    finally:
+        cleanup.remove_tree(home)
+    if any(secret in body for body in bodies):
+        return f"{claude} attaches the files that the audited text names, in spite of {NO_ATTACHMENTS} (D-246)"
+    if not any("@~/witness" in body for body in bodies):
+        return f"cannot tell whether {claude} attaches the files a prompt names (D-246): it sent no request, exit {code}"
+    return ""
+
+
+guard = functools.lru_cache(attaches)   # once a process for each `claude`; a test of anything else replaces it
+
+
 def _failed(stdout, model, why):
     """The ERROR of a call that exited nonzero or timed out, still carrying what its stdout records: tokens, tool
     calls, notices and billed models. Without them the call's spend went unrecorded and `review.outside` never saw its
@@ -342,6 +403,9 @@ def run(prompt, model, system_prompt, schema, timeout, claude="claude", tools=""
     so a timeout kills only the process group this call started, never anything matched by name (CLAUDE.md).
     """
     command = argv(model, system_prompt, schema, tools=tools, claude=claude, add_dirs=add_dirs)
+    why = guard(claude if wrap is None else shutil.which(claude, path="/usr/bin") or claude)   # the sandbox's PATH
+    if why:
+        return Outcome(ERROR, reasons=[why])
     if wrap is not None:
         command = wrap(command)
     # A wrapped (sandboxed) call gets its credential inside the sandbox (`sandbox.reviewer_argv`); the key stays out of
@@ -351,7 +415,8 @@ def run(prompt, model, system_prompt, schema, timeout, claude="claude", tools=""
     try:
         process = subprocess.Popen(
             command, cwd=cwd, env=env, start_new_session=True,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+            errors="replace",   # a call that is stopped can end in the middle of a character
         )
         try:
             stdout, stderr = process.communicate(input=prompt, timeout=timeout)
