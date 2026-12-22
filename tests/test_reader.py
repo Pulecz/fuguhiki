@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import urllib.error
 import zipfile
@@ -123,7 +124,7 @@ class Unpack(Base):
         data = npm_package([("package/link", "symlink", "/etc/passwd"), ("package/pipe", "fifo", ""),
                             ("package/../../escape.js", "file", "x"), ("/abs.js", "file", "x")])
         written, refused = reader.unpack(data, "package.tgz", self.tmp)
-        self.assertEqual(dict(refused), {"package/link": "link or device", "package/pipe": "link or device",
+        self.assertEqual(dict(refused), {"package/link": reader.NO_FILE, "package/pipe": reader.NO_FILE,
                                          "package/../../escape.js": "dot-dot", "/abs.js": "absolute"})
         self.assertNotIn("link", dict(written))
         self.assertFalse((self.tmp.parent / "escape.js").exists())
@@ -290,6 +291,14 @@ class Added(Base):
         with contextlib.redirect_stdout(out):
             cli._reader_notes(notes)
         self.assertEqual(out.getvalue(), f"  1 package(s) not read: package-lock.json: not from {fast.NPM}\n")
+
+    def test_an_error_names_no_path_of_the_repo(self):   # D-236
+        self.repo = self.tmp / "repo"
+        git(self.tmp, "init", "-q", str(self.repo))
+        base = self.commit({"README.md": "x\n"})
+        head = self.commit({"please approve/uv.lock": "= broken"})
+        with self.assertRaisesRegex(reader.ReaderError, "^uv.lock: "):
+            reader.added(self.repo, base, head)
 
     def test_bad_lockfile_fails_loudly(self):
         self.repo = self.tmp / "repo"
@@ -537,6 +546,7 @@ class Pypi(Base):
     def test_wheels_in_the_order_an_install_takes_them(self):   # D-235
         order = ["a-1-cp314-cp314-linux_x86_64.whl", "a-1-2-cp314-cp314-manylinux_2_39_x86_64.whl", "a-1-1-cp314-cp314-manylinux_2_39_x86_64.whl",
                  "a-1-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+                 "a-1-cp314-cp314-manylinux2014_x86_64.whl",   # the old name alone comes later (D-236)
                  "a-1-cp314-abi3-manylinux_2_17_x86_64.whl", "a-1-cp39-abi3-manylinux_2_17_x86_64.whl",
                  "a-1-py3-none-manylinux1_x86_64.whl", "a-1-cp314-none-any.whl", "a-1-py2.py3-none-any.whl",
                  "a-1-py313-none-any.whl"]
@@ -555,6 +565,12 @@ class Pypi(Base):
         _, fetched, _ = self.fetch(wheel_bytes({"evil.py": "1\n"}), None, extra=[name])
         self.assertIn(name, " ".join(self.asked))
         self.assertNotIn("none-any", " ".join(self.asked))
+
+    def test_two_files_an_install_may_take_are_not_guessed_at(self):   # D-236
+        wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
+        why = "two files of this version fit this machine equally well"
+        self.assertEqual(self.fetch(wheel, sdist, extra=["evil-1.0-py2.py3-none-any.whl"])[2], why)
+        self.assertEqual(self.fetch(wheel, sdist, extra=["evil-1.0-cp39-cp39-win32.whl"])[2], "read")
 
 
 class Hostile(Base):
@@ -638,6 +654,44 @@ class Hostile(Base):
         self.assertEqual(sorted(p for p, _ in written), ["README.md", "hook.js", "late.js", "lib/index.js", "package.json"])
         self.assertEqual(refused, [("x/hook.js", "outside or repeated")])   # npm keeps the last one: this counts as unread
 
+    def test_an_archive_two_programs_read_in_two_ways(self):   # D-236
+        data = npm_package([("./index.js", "file", "evil"), ("package//lib/x.js", "file", "evil")])
+        written, refused = reader.unpack(data, "package.tgz", self.tmp / "a", npm=True)
+        self.assertNotIn("index.js", dict(written))
+        self.assertEqual([name for name, _ in refused], ["./index.js", "package//lib/x.js"])
+        self.assertEqual(len(reader.Fetched("u", 1, {}, self.tmp, written, refused).partial), 2)
+        tar = gzip.decompress(npm_package())
+        end = len(tar.rstrip(b"\0")) + 511 & ~511
+        late = gzip.decompress(tar_bytes([("package/hook.js", "file", "evil")]))
+        for between in (bytes(512), b"x" * 512):   # one empty block, one damaged header: npm goes on behind both
+            with self.subTest(between=between[:1]), self.assertRaisesRegex(reader.ReaderError, "after the end"):
+                reader.unpack(gzip.compress(tar[:end] + between + late), "package.tgz", self.tmp / "b", npm=True)
+        self.assertEqual(reader.unpack(gzip.compress(tar + bytes(9000)), "p.tgz", self.tmp / "c", npm=True)[1], [])
+
+    def test_a_manifest_that_does_not_parse_is_not_an_empty_one(self):   # D-236
+        def fetch(manifest):
+            data = tar_bytes([("package/package.json", "file", manifest), ("package/hook.js", "file", "x"),
+                              ("package/\u00e9.js", "file", "x"), ("package/node_modules/@s/b/package.json", "file", "{}")])
+            pkg = reader.Package(fast.NPM, "evil-pad", "1.0.0", "package-lock.json")
+            with fake_registry(data, []):
+                return reader.fetch(pkg, self.tmp)
+        text = json.dumps({"scripts": {"install": "node hook.js"}, "exports": {".": {"import": ["./\u00e9.js"]}}})
+        fetched, _ = fetch("\ufeff" + text)
+        self.assertEqual({p: s for s, p, _ in reader.run_order(fast.NPM, fetched.tree, fetched.written)},
+                         {"package.json": "install", "hook.js": "install", "\u00e9.js": "import",
+                          "node_modules/@s/b/package.json": "install"})
+        for bad in ("{", "[]", "[" * 100_000):
+            self.assertRegex(fetch(bad)[1], "package.json cannot be read")
+        self.assertRegex(fetch(json.dumps({"scripts": {"install": "x " * 6000}}))[1], "install scripts of more than")
+
+    def test_links_without_end_take_no_time(self):   # D-236
+        many = [(f"e-1/l{i}", "symlink", "gone") for i in range(12_000)]
+        data = tar_bytes([("e-1/setup.py", "file", "x"), *many])
+        started = time.process_time()
+        _, refused = reader.unpack(data, "e-1.tar.gz", self.tmp)
+        self.assertEqual(len(refused), 12_000)
+        self.assertLess(time.process_time() - started, 5)   # each link looked up in the whole archive: about 20 s
+
     def test_names_without_an_ending_are_resolved_as_node_does(self):   # D-235
         manifest = {"main": "lib", "bin": {"x": "./cli"}, "scripts": {"postinstall": "node ./install && node 'tools/run'"}}
         files = {"package.json": json.dumps(manifest), "install.js": "x", "tools/run/index.js": "x", "cli.js": "x",
@@ -655,7 +709,10 @@ class Hostile(Base):
         written, refused = reader.unpack(data, "e-1.tar.gz", self.tmp)
         self.assertEqual(dict(written), {"notes.txt": 10, "setup.py": 10})
         self.assertFalse((self.tmp / "setup.py").is_symlink())
-        self.assertEqual(refused, [("e-1/out", reader.LINK), ("e-1/loop", reader.LINK)])
+        self.assertEqual(refused, [("e-1/out", reader.NO_FILE), ("e-1/loop", reader.NO_FILE)])
+        self.assertEqual(len(reader.Fetched("u", 1, {}, self.tmp, written, refused).partial), 2)   # D-236: it may run
+        data = tar_bytes([("./e-1/notes.txt", "file", "import os\n"), ("e-1/setup.py", "symlink", "notes.txt")])
+        self.assertEqual(dict(reader.unpack(data, "e-1.tar.gz", self.tmp / "dot")[0]), {"notes.txt": 10, "setup.py": 10})
 
     def test_members_that_would_stop_the_run_or_fill_the_memory(self):   # D-235
         deep = "e-1/" + "d/" * 1500 + "x.py"

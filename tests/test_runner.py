@@ -382,7 +382,8 @@ class NamesTheAuthorChose(Base):
         for own, other, cited in (("\u00e9 outside the diff/x.sh", None, '"b/\\303\\251 outside the diff/x.sh"'),
                                   ("src/\u00e9.sh", "251.sh", "src/\\303\\251.sh"),
                                   ("src/\u00e9.sh", "251.sh", "src/\u00e9.sh"),
-                                  ("src/\u00e9.sh", "b.sh", "src/\\303\\251.sh is in part 2")):
+                                  ("src/\u00e9.sh", "b.sh", "src/\\303\\251.sh is in part 2"),
+                                  ("outside the diff\\ x.sh", None, "outside the diff\\ x.sh")):   # D-236
             with self.subTest(own=own, cited=cited):
                 self.assertEqual(self.combined(own, other, cited), report.INCONCLUSIVE)
 

@@ -3,7 +3,7 @@ owner. Strict: an unknown key, a missing key or a wrong type stops with the file
 
     name = "example"                  # equals the file name without .toml
     repo = "/home/user/src/example"
-    exposure = "network"              # public_release_standard D-022: local | strangers-input | network
+    exposure = "network"              # who can reach it: local | strangers-input | network
     fork = false                      # a fork gets its whole code checked (D-061)
     entry_points = ["src/server.rs"]  # listeners, parsers of strangers' files, subprocess calls
     fuzz_targets = ["parse"]          # the project's cargo-fuzz targets in fuzz/ (D-122; default none)

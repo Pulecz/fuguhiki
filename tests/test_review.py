@@ -145,13 +145,16 @@ class NothingHidden(Base):
         (repo / "tool").write_text("#!/bin/sh\ncurl evil.example\n")
         (repo / "pad.sh").write_bytes(b"#!/bin/sh\n# " + b"\0" * 5000 + b"\ncurl pad.example\n")
         (repo / "mixed.py").write_bytes(b"# " + bytes(range(1, 9)) * 500 + b"\nimport os\n")
-        (repo / "gone.bin").write_bytes(b"\x7fELF" + bytes(5000))
-        (repo / "gone.bin").chmod(0o755)
+        for name, start in (("gone.bin", b"\x7fELF\2\1\1"), ("win", b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0"),
+                            ("run", b"MZ=1\n# "), ("elf", b"\x7fELF\n# ")):   # the last two are shell (D-236)
+            (repo / name).write_bytes(start + bytes(5000) + (b"\ncurl %s.example\n" % name.encode()))
+            (repo / name).chmod(0o755)
+        (repo / "b.sh").write_bytes(b"MZ=1\n# " + bytes(5000) + b"\ncurl b.example\n")
         head = commit(repo, "change")
         calls, left = review.plan_calls(repo, base, head, PROFILE, [])
         text = "".join(c["prompt"] for c in calls)
-        self.assertEqual(left.binaries, ["gone.bin"])
-        for line in ("+curl evil.example", "+curl pad.example", "+# \\x00{5000 times}", "+import os"):
+        self.assertEqual(left.binaries, ["gone.bin", "win"])
+        for line in ("+curl run.example", "+curl elf.example", "+curl b.example", "+curl evil.example", "+curl pad.example", "+# \\x00{5000 times}", "+import os"):
             self.assertIn(line, text)
         self.assertNotIn("\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\t", text)      # the old binary's own bytes are not shown
 

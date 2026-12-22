@@ -130,7 +130,7 @@ class Fetched:
 
     @property
     def partial(self):
-        """Members left out that may hold code: anything but a link, whose target is read under its own name."""
+        """Members left out that may hold code: anything but a link in an npm package, which npm drops too."""
         return [(name, why) for name, why in self.refused if why != LINK]
 
 
@@ -176,7 +176,7 @@ def added(repo, base, head):
             pinned = fast.locked_files(registry, new_text)
             moved = {(name, version) for name, version, _ in fast.file_urls(registry, new_text)}
         except fast.FastError as exc:
-            raise ReaderError(f"{rel}: {exc}") from None
+            raise ReaderError(f"{lockfile}: {exc}") from None   # the path is its author's text (D-236)
         notes[f"{lockfile}: not from {registry}"] += len(elsewhere)
         for name in sorted(set(new) - set(old)):
             if registry not in REGISTRIES:
@@ -238,7 +238,8 @@ def _json(url):
 def metadata(pkg):
     """{archives: [{url, filename, integrity | sha256, part}], facts, others} for the package's files, or None when that
     version is gone. From PyPI both the wheel an install here takes and the sdist are read: a payload in one of them
-    only is invisible in the other (D-233). `others` counts the version's files that are not read."""
+    only is invisible in the other (D-233). `others` counts the version's files that are not read; `tied` says that
+    two of them are as good for an install here, so which one it takes is not known (D-236)."""
     if pkg.registry == fast.NPM:
         body = _json(f"{fast.NPM_REGISTRY}{urllib.parse.quote(pkg.name, safe='@')}")
         meta = ((body or {}).get("versions") or {}).get(pkg.version)
@@ -259,6 +260,7 @@ def metadata(pkg):
     sdists = [u for u in urls if u.get("packagetype") == "sdist"]
     wheels = sorted((u for u in urls if str(u.get("filename", "")).endswith(".whl")),
                     key=lambda u: (wheel_rank(str(u["filename"])) or (99,), str(u["filename"])))
+    best = [rank for u in wheels if (rank := wheel_rank(str(u["filename"])))][:2]
     picked = [("wheel", u) for u in wheels[:1]] + [("sdist", u) for u in sdists[:1]]
     if not picked:
         return None
@@ -267,6 +269,7 @@ def metadata(pkg):
     info = body.get("info") or {}
     return {"archives": [{"url": u["url"], "filename": str(u["filename"]), "sha256": u["digests"]["sha256"],
                           "part": part if len(picked) > 1 else ""} for part, u in picked],
+            "tied": len(best) == 2 and best[0] == best[1] or not best and len(sdists) > 1,
             "others": len(urls) - len(picked), "known": {f"sha256:{u['digests']['sha256']}" for u in urls},
             "facts": {"description": str(info.get("summary") or ""), "homepage": str(info.get("home_page") or ""),
                       "repository": json.dumps(info.get("project_urls") or {}, sort_keys=True),
@@ -291,7 +294,9 @@ def wheel_rank(filename, python=sys.version_info.minor, glibc=None):
     for tag, abi, system in itertools.product(*(field.split(".")[:64] for field in fields[-3:])):
         many = re.fullmatch(r"manylinux_2_(\d{1,4})_x86_64", system)
         needs = int(many[1]) if many else MANYLINUX.get(system)
-        place = -1 if system in ("any", "linux_x86_64") else glibc - needs if needs is not None and needs <= glibc else None
+        place = -1 if system in ("any", "linux_x86_64") else None
+        if needs is not None and needs <= glibc:
+            place = 2 * (glibc - needs) + (not many)   # the old name of a tag comes after its new one (D-236)
         version = re.fullmatch(r"(cp|py)3(\d{0,3})", tag)
         if place is None or not version:
             continue
@@ -324,6 +329,7 @@ def hash_ok(data, integrity=None, sha256=None):
 # --- unpacking (D-192) -----------------------------------------------------------------------------------------------
 
 DEPTH_MAX = 64
+NO_FILE = "a link to no file of the archive, a pipe or a device"   # an install may follow it: it counts as not read
 
 
 def member_path(name):
@@ -341,7 +347,9 @@ def member_path(name):
 
 
 def _members(data, filename, npm=False):
-    """(name, kind, size, opener) per member in archive order; kind is "file", "dir" or the reason it is refused."""
+    """(name, kind, size, opener) per member in archive order; kind is "file", "dir" or the reason it is refused. Python
+    stops at the first damaged header or empty block of a tar and npm reads on, so anything but zeros after the end
+    makes the archive unreadable here (D-236)."""
     if filename.endswith((".whl", ".zip")):
         if data.count(b"PK\x01\x02") > 4 * MEMBERS_MAX:   # the directory alone would fill the memory
             raise ReaderError(f"{filename}: more than {4 * MEMBERS_MAX:,} members (D-233)")
@@ -355,35 +363,36 @@ def _members(data, filename, npm=False):
             else:
                 yield info.filename, "file", info.file_size, (lambda i=info: z.open(i))
         return
-    t = tarfile.open(fileobj=io.BytesIO(_plain(data, filename)), mode="r:")
-    for count, info in enumerate(t):
-        if count == 4 * MEMBERS_MAX:
-            yield "(the rest of the archive)", "over the cap", 0, None
-            return
+    tar = _plain(data, filename)
+    t = tarfile.open(fileobj=io.BytesIO(tar), mode="r:")
+    members = list(itertools.islice(t, 4 * MEMBERS_MAX + 1))
+    if len(members) > 4 * MEMBERS_MAX:
+        members.pop()
+        yield "(the rest of the archive)", "over the cap", 0, None
+    elif tar.count(0, t.offset) != len(tar) - t.offset:
+        raise ReaderError(f"{filename}: more data after the end of the archive (D-236)")
+    named = {posixpath.normpath(info.name): info for info in members}
+    for info in members:
         if info.isdir():
             yield info.name, "dir", 0, None
         elif info.isreg():
             yield info.name, "file", info.size, (lambda i=info: t.extractfile(i))
-        elif not npm and (info.issym() or info.islnk()) and (target := _linked(t, info)):
+        elif not npm and (target := _linked(named, info)):
             yield info.name, "file", target.size, (lambda i=target: t.extractfile(i))
         else:
-            yield info.name, LINK, 0, None   # npm drops a link; a pipe or a device holds no code
+            yield info.name, LINK if npm else NO_FILE, 0, None   # npm drops a link; pip unpacks it
 
 
-def _linked(t, info):
+def _linked(named, info):
     """The regular member an sdist's link leads to, or None: what runs under the link's name is that member's bytes
-    (`setup.py` may be a link to `notes.txt`), and pip unpacks the link (D-235)."""
-    for _ in range(8):
+    (`setup.py` may be a link to `notes.txt`), and pip unpacks the link (D-235). `named` holds the members by their
+    normalised names, since a link and its target may spell one name in two ways (D-236)."""
+    for _ in range(8 if info.issym() or info.islnk() else 0):
         name = info.linkname if info.islnk() else posixpath.join(posixpath.dirname(info.name), info.linkname)
-        try:
-            info = t.getmember(posixpath.normpath(name))
-        except KeyError:
-            return None
-        if info.isreg():
-            return info
-        if not (info.issym() or info.islnk()):
-            return None
-    return None
+        info = named.get(posixpath.normpath(name))
+        if info is None or info.isreg() or not (info.issym() or info.islnk()):
+            break
+    return info if info is not None and info.isreg() else None
 
 
 def _plain(data, filename):
@@ -422,6 +431,8 @@ def unpack(data, filename, dest, npm=False):
     written, refused, total = [], [], 0
     for name, kind, size, opener in entries:
         path, why = member_path(name)
+        if npm and kind == "file" and path not in (name, None):   # `./index.js` is index.js for npm (D-236)
+            path, why = None, "a name that npm lays out in another way"
         if path is not None and strip:
             path = path.split("/", 1)[1] if "/" in path else None
             if path is None:
@@ -485,6 +496,8 @@ def fetch(pkg, work):
         return None, "the lockfile pins a file the registry does not hold for this version"
     if not all(_registry_url(archive["url"]) for archive in meta["archives"]):
         return None, "the registry names a file on another host"
+    if meta.get("tied"):
+        return None, "two files of this version fit this machine equally well"
     tree = pathlib.Path(tempfile.mkdtemp(prefix="pkg-", dir=work))
     done, why = _fetch_into(tree, meta, pinned)
     if done is None:
@@ -512,6 +525,11 @@ def _fetch_into(tree, meta, pinned):
             files, left = unpack(data, archive["filename"], tree / part, npm="integrity" in archive)
         except ReaderError as exc:
             return None, f"cannot be unpacked: {exc}"
+        if "integrity" in archive:
+            try:
+                _manifest(tree / part)
+            except ReaderError as exc:
+                return None, str(exc)
         size += len(data)
         refused += left
         for path, n in files:
@@ -528,7 +546,36 @@ def _fetch_into(tree, meta, pinned):
 
 # --- the call -------------------------------------------------------------------------------------------------------
 
+HOOKS_MAX = 10_000
+BUNDLED = re.compile(r"(?:^|/)node_modules/(?:@[^/]+/)?[^/]+/package\.json")   # npm runs a bundled package's hooks too
 NODE_TRIES = ("", ".js", ".json", ".node", ".cjs", ".mjs", "/package.json", "/index.js", "/index.json", "/index.node")
+
+
+def _manifest(tree, path="package.json"):
+    """A package.json as npm reads it: a leading byte order mark is dropped. One that is no table, or whose install
+    scripts are longer than any honest ones, is a ReaderError: taken as empty, it would hide what runs (D-236)."""
+    try:
+        pkg = json.loads((tree / path).read_text(encoding="utf-8-sig", errors="replace"))
+        if not isinstance(pkg, dict):
+            raise ValueError("no table")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ReaderError(f"package.json cannot be read ({type(exc).__name__})") from None
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+    hooks = " ".join(str(scripts.get(k, "")) for k in ("preinstall", "install", "postinstall", "prepare"))
+    if len(hooks) > HOOKS_MAX:
+        raise ReaderError(f"install scripts of more than {HOOKS_MAX:,} characters")
+    return pkg, hooks
+
+
+def _strings(value):
+    """Every string in a JSON value, without recursion."""
+    left = [value]
+    while left:
+        value = left.pop()
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (dict, list)):
+            left.extend(value.values() if isinstance(value, dict) else value)
 
 
 def _node_files(entry, sizes):
@@ -544,14 +591,8 @@ def run_order(registry, tree, written, parts=()):
     sizes = dict(written)
     stage = {}
     if registry == fast.NPM and "package.json" in sizes:
-        try:
-            pkg = json.loads((tree / "package.json").read_text(errors="replace"))
-        except (ValueError, RecursionError):
-            pkg = {}
-        pkg = pkg if isinstance(pkg, dict) else {}
-        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
-        hooks = " ".join(str(scripts.get(k, "")) for k in ("preinstall", "install", "postinstall", "prepare"))
-        stage["package.json"] = "install"
+        pkg, hooks = _manifest(tree)
+        stage = {path: "install" for path in sizes if path == "package.json" or BUNDLED.search(path)}
         if "binding.gyp" in sizes:   # with it npm runs `node-gyp rebuild` though no script says so
             stage["binding.gyp"] = "install"
         words = re.findall(r"[^\s\"'`;&|()<>=]+", hooks)
@@ -561,14 +602,13 @@ def run_order(registry, tree, written, parts=()):
         if not _node_files(entries[0], sizes):
             entries.append("index.js")   # node's own fallback
         exports = pkg.get("exports")
-        if exports:
-            entries += [v for v in json.dumps(exports).split('"') if v.startswith("./")]
+        entries += [v for v in _strings(exports) if v.startswith("./")]   # a pattern names no file: `code`, as before
         for entry in entries:
             for path in _node_files(entry, sizes):
                 stage.setdefault(path, "import")
                 if path.endswith("/package.json"):   # a directory with a package.json of its own names its `main`
-                    with contextlib.suppress(ValueError, RecursionError, AttributeError):
-                        inner = json.loads((tree / path).read_text(errors="replace")).get("main")
+                    with contextlib.suppress(ReaderError):
+                        inner = _manifest(tree, path)[0].get("main")
                         for found in _node_files(posixpath.join(posixpath.dirname(path), str(inner)), sizes) if inner else ():
                             stage.setdefault(found, "import")
         bins = pkg.get("bin")

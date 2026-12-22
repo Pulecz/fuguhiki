@@ -9,7 +9,7 @@
 name = "example"
 ## Required. The project's repository, an absolute path.
 repo = "/home/user/src/example"
-## Required. public_release_standard D-022: local | strangers-input | network.
+## Required. Who can reach the project: local | strangers-input | network.
 exposure = "local"
 
 ## A fork gets its whole code checked (D-061) and is never fuzzed (D-083).

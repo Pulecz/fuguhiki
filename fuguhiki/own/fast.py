@@ -339,7 +339,8 @@ def _npm_entries(text, each):
                     if alias:
                         each(alias[1], dict(pkg, version=alias[2]))
                     elif isinstance(version, str) and re.search(r"[:/]", version):
-                        if not version.startswith("file:"):   # a workspace member, or a folder of this disk
+                        # a workspace member or a folder of this disk is left out, an archive is not (D-236)
+                        if not NPM_FOLDER.match(version) or pkg.get("resolved") is not None:
                             each(name, dict(pkg, version=None, resolved=version))
                     else:
                         each(name, pkg)
@@ -398,6 +399,8 @@ def _is_pypi_file(file, name, version):
     """Whether a file on PyPI is one of `name` at `version`. A wheel's first two fields are its project and version; an
     sdist's name may hold a `-` of its own, so every place to part it is tried, and both halves must match whole: as a
     prefix, `requests_2_32_3-1.0.tar.gz` of another project reads as `requests` 2.32.3 (D-235)."""
+    if len(file) > 255:   # no file system holds it, and the places to part it grow with its length (D-236)
+        return False
     if file.endswith(".whl"):
         parts = file.split("-")
         halves = [parts[:2]] if len(parts) in (5, 6) else []
@@ -409,6 +412,9 @@ def _is_pypi_file(file, name, version):
 
 
 WEB = re.compile(r"\s*https?:", re.I)
+# a file on PyPI and nothing after its name: behind a `?` or a `#` another name would be the one that is checked (D-236)
+PYPI_FILE = re.compile(re.escape(PYPI_FILES) + r"(?:[A-Za-z0-9_-][A-Za-z0-9._-]*/)+((?:[A-Za-z0-9._+!-]|%2[Bb1])+)")
+NPM_FOLDER = re.compile(r"file:(?!.*\.(?:tgz|tar\.gz|tar)$)", re.I)   # npm takes any other `file:` for a folder
 
 
 def file_urls(registry, text):
@@ -437,8 +443,8 @@ def file_urls(registry, text):
                 url = file.get("url") if isinstance(file, dict) else None
                 if file is None:
                     continue
-                if not str(url).startswith(PYPI_FILES) or \
-                        not _is_pypi_file(urllib.parse.unquote(str(url).rsplit("/", 1)[-1]), name, version):
+                match = PYPI_FILE.fullmatch(str(url))
+                if not match or not _is_pypi_file(urllib.parse.unquote(match[1]), name, version):
                     found.add((name, version, str(url)))
     return found
 

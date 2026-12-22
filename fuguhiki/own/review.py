@@ -167,7 +167,7 @@ def file_diff(repo, base, head, path, attr_source):
 BINARY = re.compile(rb"^Binary files .* differ$", re.M)
 CONTROLS = re.compile(rb"([\x00-\x08\x0b\x0e-\x1a\x1c-\x1f\x7f])\1*")
 SAMPLE = 200_000
-PROGRAMS = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\0asm")
+PROGRAMS = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\0asm")
 CODE_NAME = re.compile(r"\.(py|pyw|pth|sh|bash|zsh|fish|js|mjs|cjs|ts|tsx|jsx|rs|go|c|h|cpp|hpp|cs|java|rb|pl|php|lua|ps1|bat"
                        r"|cmd|toml|ya?ml|json|html?|css|gd|mk|cfg|ini|service|install)$|(^|/)(makefile|pkgbuild|justfile)$", re.I)
 
@@ -188,10 +188,20 @@ def _is_text(data):
 def _runs(repo, rev, path, data):
     """Whether a file full of control bytes still runs as a script: a shell skips NULs, so a page of them in a comment
     makes no program unreadable (D-235). A compiled program stays a binary; the stamp counts those."""
-    if data.startswith(PROGRAMS):
-        return False
+    if data.startswith(b"#!") or CODE_NAME.search(path):   # `MZ=1` is a line of shell, whatever a program begins with
+        return True
     entry = _git(repo, "ls-tree", rev, "--", path, env=dict(gitrange.git_env(), GIT_LITERAL_PATHSPECS="1"))
-    return data.startswith(b"#!") or bool(CODE_NAME.search(path)) or entry.startswith(b"100755")
+    return entry.startswith(b"100755") and not _program(data)
+
+
+def _program(data):
+    """Whether the bytes are a compiled program by more than their first letters, which a script may share (D-236)."""
+    if data.startswith(b"MZ"):
+        at = int.from_bytes(data[60:64], "little")
+        return data[at:at + 4] == b"PE\0\0"
+    if data.startswith(b"\x7fELF"):
+        return data[4:5] in (b"\1", b"\2") and data[5:6] in (b"\1", b"\2") and data[6:7] == b"\1"
+    return data.startswith(PROGRAMS)
 
 
 @dataclasses.dataclass

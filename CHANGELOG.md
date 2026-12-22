@@ -27,6 +27,10 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
   - `own review --packages` reads the wheel that installs on this machine, and calls a package read only when the log of
     the call shows that what runs first was read. Its notes give counts and no names.
   - `own review` shows a script full of control bytes instead of calling it a binary.
+- The review of these found 13 more, fixed the same way (T-148, D-236, journal 0185). What a user notices:
+  - `own review --packages` says NOT READ for a package whose archive or `package.json` two programs could read in two
+    ways, and for a version with two files that fit this machine equally well.
+  - `own fast` blocks a PyPI address with anything after the file's name, and names an npm archive taken from the disk.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
   asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's
@@ -168,7 +172,7 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
 - `fuguhiki pr`: a stranger's pull request through the upstream mode (T-035, D-136, D-137, journal 0053). The PR's
   head and its target branch are fetched over https or file only into a bare mirror under
   `~/.local/state/fuguhiki/pr/` (no checkout, no hook, objects checked); the PR's own commits are the units; stdout
-  carries counts only and the report files are 0600 in a 0700 directory (public_release_standard:D-043).
+  carries counts only and the report files are 0600 in a 0700 directory.
 - The `pr` pack: categories MALICE, CI, BUILD, DEPS, AGENT, WEAKEN, INJECTION; blocking filename rules (workflows,
   build and install hooks, CLAUDE.md, `.claude/`, AGENTS.md, `.mcp.json`) that also cover unread sections.
 - `packs.load` takes a pack's categories from its own schema; nai is unchanged.
@@ -269,7 +273,7 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
   reachable from it; a tree with nothing to show logs one OK row and makes no call.
 - `own gate`, `own stamp`, `own stamp verify` (T-033, D-113): the gate (sweep at the pin with every check run, every
   commit reviewed OK, no finding open at any severity), an HMAC-SHA256 stamp keyed by `stamp.key` in the store, and
-  its check for public_release_standard's release-check. Status contract 4: `stamp`.
+  its check for release-check. Status contract 4: `stamp`.
 
 ## 0.3.0 - 2026-10-22
 - `fuguhiki own review --profile NAME --range BASE..HEAD --model ID [--plan]` (T-046, D-109): one `claude -p` call per

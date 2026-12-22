@@ -1,11 +1,12 @@
-"""The gate and the stamp (T-033, D-113; D-059, D-065, public_release_standard:D-041).
+"""The gate and the stamp (T-033, D-113; D-059, D-065): no release without one.
 
 The gate says whether a project may be stamped at a pin: the last floor sweep is at the pin with every check run,
 every commit reachable from the pin is covered OK by the reviewer on the release model (D-171, D-228), and no finding
 is open at any severity. The stamp is a few `key = value` lines (counts and versions only, never a finding) closed by
 `mac`, an HMAC-SHA256 keyed by a secret in the private store, so only the owner's machine can make or check one. The
 project commits it alone as `.auditer-stamp`; `verify` reads it from the repo's git objects and holds it against the
-store's copy, and lets later commits touch only the stamp and public_release_standard's `.release-check`.
+store's copy, and lets later commits touch only the stamp and `.release-check`, the rulings that release-check (the
+`release/` folder of llm_slop_rules) reads.
 """
 import datetime
 import hashlib
@@ -20,7 +21,7 @@ from fuguhiki.own import floor, profile, review, store
 
 FORMAT = 1
 FILE = ".auditer-stamp"
-AFTER = (FILE, ".release-check")   # all a commit after the stamped one may touch (D-113, public_release_standard:D-048)
+AFTER = (FILE, ".release-check")   # all a commit after the stamped one may touch (D-113)
 KEYS = ("format", "fuguhiki", "date", "project", "commit", "floor", "review", "fixed", "accepted", "open", "mac")
 RELEASE_MODEL = "claude-opus-5-6"   # the only reviewer whose runs the gate counts (D-171, D-228)
 

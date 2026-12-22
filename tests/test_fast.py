@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -420,6 +421,28 @@ class Pass(unittest.TestCase):
         self.assertEqual((self.blocking(result), fake.calls), (["npm:evil"], []))
         self.assertIn("not vetted: package-lock.json mine (not from npm)", result.notes)
         self.assertNotIn(" ws ", " ".join(result.notes))
+
+    def test_an_archive_of_this_disk_is_a_source_a_folder_is_not(self):   # D-236
+        text = json.dumps({"lockfileVersion": 1, "dependencies": {
+            "ws": {"version": "file:packages/ws"}, "a": {"version": "file:vendor/a.tgz"},
+            "b": {"version": "file:vendor/B.TAR.GZ"},
+            "c": {"version": "file:packages/c", "resolved": "https://evil.example/c.tgz"}}})
+        self.assertEqual(fast.packages(fast.NPM, text), ({}, {"a", "b", "c"}))
+
+    def test_the_name_of_a_pypi_file_is_the_one_that_is_fetched(self):   # D-236
+        def hits(url):
+            lock = uv_lock("requests").rstrip("\n") + f'\nsdist = {{ url = "{url}", hash = "sha256:00" }}\n'
+            return len(fast.file_urls(fast.PYPI, lock))
+        root = "https://files.pythonhosted.org/packages/aa/bb/"
+        self.assertEqual(hits(root + "requests-1.0.tar.gz"), 0)
+        self.assertEqual(hits(root + "requests-1.0%2Blocal.tar.gz"), 1)   # another version
+        for tail in ("evil-1.0.tar.gz?/requests-1.0.tar.gz", "evil-1.0.tar.gz#/requests-1.0.tar.gz",
+                     "evil-1.0.tar.gz%3F/requests-1.0.tar.gz", "../evil/requests-1.0.tar.gz", "requests-1.0.tar.gz?x"):
+            with self.subTest(tail=tail):
+                self.assertEqual(hits(root + tail), 1)
+        started = time.process_time()
+        self.assertEqual(hits(root + "-" * 100_000 + ".tar.gz"), 1)   # ten gigabytes of places to part it
+        self.assertLess(time.process_time() - started, 1)
 
     def test_a_lockfile_that_is_a_link_blocks(self):   # D-235
         self.stage("deps.txt", self.npm_lock(("no-such-npm", "1.0.0")))

@@ -1,5 +1,5 @@
-# .release-check - the rulings public_release_standard's release-check reads (its D-048), for fuguhiki's public
-# repo. Kept in the lab as docs/public/release-check; the sync writes it as .release-check (D-219, D-220).
+# .release-check - the rulings that release-check (the `release/` folder of llm_slop_rules) reads, for fuguhiki's
+# public repo. Kept in the lab as docs/public/release-check; the sync writes it as .release-check (D-219, D-220).
 # Tab-separated: accept <class> <path> <count> <reason>: the hits of that class in that file, tree and history,
 # accepted at exactly <count>; one more, or one fewer, fails again. None of them is private data.
 accept	path	fuguhiki/sandbox.py	6	the sandbox's own home directories inside its bwrap namespace (HOME, BUILD_HOME, LINT_HOME), no person's (D-058)

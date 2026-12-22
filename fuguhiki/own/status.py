@@ -1,4 +1,4 @@
-"""The status contract other tools read (D-066, D-080; as bench_kit:D-061): `python -m fuguhiki own status --json`.
+"""The status contract other tools read (D-066, D-080): `python -m fuguhiki own status --json`.
 
 Per project: its exposure, its open findings by severity, the accepted and fixed counts, the project's answers to the
 findings it was sent (D-154), the last sweep and the last

@@ -244,22 +244,29 @@ def _covers(path, files):
     return any(fnmatch.fnmatchcase(f, pat) for f in files for pat in (path, path + "/*", "*/" + path))
 
 
+def _forms(entry):
+    """The entry as written and with git's escapes resolved: a file may be cited either way, and a name may hold a
+    backslash of its own (D-235, D-236)."""
+    return {str(entry), gitrange.unescape(str(entry))}
+
+
 def _names_own(entry, own):
     """True when the entry names a file this very call was given: then it is material not read, whatever else it says."""
-    text = gitrange.unescape(str(entry))
-    return any(_covers(p, own) for p in _PATH.findall(text)) or any(
-        re.search(rf"(?<![\w./-]){re.escape(f)}(?![\w/-])", text) for f in own)
+    return any(any(_covers(p, own) for p in _PATH.findall(text)) or any(
+        re.search(rf"(?<![\w./-]){re.escape(f)}(?![\w/-])", text) for f in own) for text in _forms(entry))
 
 
 def _not_given(entry, multi_part, own=frozenset(), siblings=frozenset()):
     """The phrases are looked for outside the file names, which the commit's author chose: a directory called `outside
     the diff` says nothing (D-229). An entry that names a file of this call never counts as "in the other parts". The
-    entry may cite a path as git printed it, escaped (D-235)."""
-    text = gitrange.unescape(str(entry))
-    names = {name for f in own | siblings for name in (f, *f.split("/")) if " " in name}
-    for name in sorted(names, key=len, reverse=True):
-        text = text.replace(name, "")
-    return bool(_OUTSIDE.search(text)) or (multi_part and bool(_OTHER_PARTS.search(text)) and not _names_own(entry, own))
+    entry may cite a path as git printed it, escaped, so it is dropped only when both of its forms say so (D-235)."""
+    names = sorted({name for f in own | siblings for name in (f, *f.split("/")) if " " in name}, key=len, reverse=True)
+
+    def outside(text):
+        for name in names:
+            text = text.replace(name, "")
+        return bool(_OUTSIDE.search(text)) or multi_part and bool(_OTHER_PARTS.search(text)) and not _names_own(entry, own)
+    return all(map(outside, _forms(entry)))
 
 
 def _chunk_files(chunk):

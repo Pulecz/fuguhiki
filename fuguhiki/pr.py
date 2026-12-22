@@ -1,4 +1,4 @@
-"""A stranger's pull request as units for the upstream mode (T-035, D-136, D-137; public_release_standard:D-043).
+"""A stranger's pull request as units for the upstream mode (T-035, D-136, D-137).
 
 `fetch` copies the PR's head and the branch it targets from the remote into a bare mirror fuguhiki owns, never into
 the owner's checkout: nothing is checked out, no hook runs (`core.hooksPath=/dev/null`), every object is checked on

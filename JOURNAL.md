@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0004 | 2026-12-22 | Refused, not guessed | this commit | D-236 |
 | 0003 | 2026-12-22 | The fixes reviewed, and what that found | this commit | D-235 |
 | 0002 | 2026-12-22 | What the release review found, fixed | this commit | D-229 to D-234 |
 | 0001 | 2026-12-22 | The release candidate, fuguhiki 0.5.14 | this commit | D-227, D-228 |
