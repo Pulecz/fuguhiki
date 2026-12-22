@@ -505,7 +505,7 @@ class Pypi(Base):
 
     def fetch(self, wheel, sdist, extra=(), pinned=None, host="files.pythonhosted.org"):
         files = [("evil-1.0-py3-none-any.whl", "bdist_wheel", wheel), ("evil-1.0.tar.gz", "sdist", sdist),
-                 *((name, "bdist_wheel", b"never fetched") for name in extra)]
+                 *((name, "bdist_wheel", name.encode()) for name in extra)]
         urls = [{"filename": name, "packagetype": kind, "url": f"https://{host}/packages/aa/bb/{name}",
                  "digests": {"sha256": hashlib.sha256(data).hexdigest()}} for name, kind, data in files if data]
         body = {"info": {"summary": "s"}, "urls": urls, "releases": {"1.0": []}}
@@ -516,9 +516,10 @@ class Pypi(Base):
         def get(url, limit):
             self.asked.append(url)
             return pages.get(url)
+        listed = {u["filename"]: (u["url"], f"sha256:{u['digests']['sha256']}") for u in urls}
+        self.listed = listed
         pkg = reader.Package(fast.PYPI, "evil", "1.0", "uv.lock",
-                             tuple(("u", f"sha256:{hashlib.sha256(d).hexdigest()}")
-                                   for d in ([f[2] for f in files if f[2]] if pinned is None else pinned)))
+                             tuple(listed.values() if pinned is None else (listed.get(p, p) for p in pinned)))
         with mock.patch.object(reader, "get", get):
             return pkg, *reader.fetch(pkg, self.tmp)
 
@@ -539,8 +540,8 @@ class Pypi(Base):
 
     def test_the_lockfile_decides_which_files_are_this_version(self):
         wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
-        self.assertEqual(self.fetch(wheel, sdist, pinned=[wheel, sdist])[2], "read")
-        self.assertEqual(self.fetch(wheel, sdist, pinned=[wheel, b"another file"])[2],
+        self.assertEqual(self.fetch(wheel, sdist)[2], "read")
+        self.assertEqual(self.fetch(wheel, sdist, pinned=["evil-1.0-py3-none-any.whl", ("u", "sha256:00")])[2],
                          "the lockfile pins a file the registry does not hold for this version")
         self.assertEqual(self.fetch(wheel, sdist, host="evil.example")[2], "the registry names a file on another host")
 
@@ -567,21 +568,26 @@ class Pypi(Base):
         self.assertIn(name, " ".join(self.asked))
         self.assertNotIn("none-any", " ".join(self.asked))
 
-    def test_the_lockfile_never_chooses_the_file_that_is_read(self):   # D-237, D-238
+    def test_the_lockfile_never_chooses_the_file_that_is_read(self):   # D-237 to D-239
         """Whoever sends a uv.lock chooses what it lists. A file it leaves out, or lists without a hash, may be the one uv
         installs or the clean one that hides it, so the best file of the registry is read or none is."""
         best = f"evil-1.0-cp3{sys.version_info.minor}-cp3{sys.version_info.minor}-manylinux_2_17_x86_64.whl"
         wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
-        for pinned in ([wheel], [wheel, sdist], []):
-            with self.subTest(pinned=len(pinned)):
-                self.assertRegex(self.fetch(wheel, sdist, extra=[best], pinned=pinned)[2], "does not list the file")
+        pure, source, other = "evil-1.0-py3-none-any.whl", "evil-1.0.tar.gz", "evil-1.0-cp314-cp314-win_amd64.whl"
+        self.assertEqual(self.fetch(wheel, sdist, pinned=[pure])[2], "read")
+        self.assertEqual(self.fetch(None, sdist, pinned=[source])[2], "read")
+        unlisted, unknown = "does not list the file", "pins a file the registry does not hold"
+        for why, args, extra, pinned in (
+                (unlisted, (wheel, sdist), [best], [pure]), (unlisted, (wheel, sdist), [best], [pure, source]),
+                (unlisted, (wheel, sdist), [best], []), (unlisted, (wheel, sdist), [], [source]),
+                (unlisted, (None, sdist), [other], [other]), (unknown, (wheel, sdist), [], [pure, ("u", "sha256:00")])):
+            with self.subTest(extra=extra, pinned=pinned):
+                self.assertRegex(self.fetch(*args, extra=extra, pinned=pinned)[2], why)
                 self.assertFalse([u for u in self.asked if "packages" in u])
-        self.assertEqual(self.fetch(wheel, sdist, pinned=[wheel])[2], "read")
-        self.assertRegex(self.fetch(wheel, sdist, pinned=[sdist])[2], "does not list the file")
-        self.assertRegex(self.fetch(wheel, sdist, pinned=[b"unknown"])[2], "pins a file the registry does not hold")
-        self.assertEqual(self.fetch(None, sdist, pinned=[sdist])[2], "read")
-        self.assertRegex(self.fetch(None, sdist, extra=["evil-1.0-cp314-cp314-win_amd64.whl"], pinned=[b"never fetched"])[2],
-                         "does not list the file")
+        # the best file's hash under another file's URL: uv sees no best file and installs the pure one
+        self.fetch(wheel, sdist, extra=[best, other])
+        swapped = self.listed[other][0], self.listed[best][1]
+        self.assertRegex(self.fetch(wheel, sdist, extra=[best, other], pinned=[pure, swapped])[2], unknown)
 
     def test_two_files_an_install_may_take_are_not_guessed_at(self):   # D-236
         wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
@@ -657,11 +663,12 @@ class Hostile(Base):
     def test_a_reading_is_of_the_files_the_lockfile_pinned(self):   # D-235
         st = store.Store(self.tmp / "store")
         st.log_review("demo", {"registry": fast.NPM, "package": "evil-pad", "version": "1.0.0", "status": "OK",
-                               "pins": ["sha512-a"]}, log=reader.LOG)
+                               "listed": [["u", "sha512-a"]]}, log=reader.LOG)
         prof = argparse.Namespace(repo=self.tmp, name="demo")
-        for pins, moved, left in ((["sha512-a"], False, 0), (["sha512-b"], False, 1), (["sha512-a"], True, 1)):
-            pkg = dataclasses.replace(Fetch.PKG, files=tuple(("u", p) for p in pins), moved=moved)
-            with self.subTest(pins=pins, moved=moved), mock.patch.object(reader, "added", lambda *a: ([pkg], {})), \
+        for files, moved, left in (([("u", "sha512-a")], False, 0), ([("u", "sha512-b")], False, 1), ([], False, 1),
+                                   ([("another", "sha512-a")], False, 1), ([("u", "sha512-a")], True, 1)):   # D-239
+            pkg = dataclasses.replace(Fetch.PKG, files=tuple(files), moved=moved)
+            with self.subTest(files=files, moved=moved), mock.patch.object(reader, "added", lambda *a: ([pkg], {})), \
                     mock.patch.object(reader.review, "resolve_range", lambda *a: ("b", "h")):
                 self.assertEqual(len(reader.plan(st, prof, "b", "h")[0]), left)
 
@@ -737,6 +744,9 @@ class Hostile(Base):
             "a directory's name for a file": after(record(b"path=package/x/"), name="package/x", data=hidden),
             "a second size": after(record(b"size=1_024"), data=hidden + hidden),
             "a size of its own": after(record(b"size=512"), data=hidden),
+            "a link's target from two headers": after(record(b"linkpath=a.js"))[:1024]
+            + after(b"b.js\0", kind=b"K", change={156: b"2", 157: b"c.js"}),
+            "a name from two headers": after(record(b"path=package/a.js"))[:1024] + after(b"package/a.js\0", kind=b"L"),
             "a key twice": after(record(b"path=package/a") + record(b"path=package/b")),
             "an empty name in a record": after(record(b"path=")),
             "a record that is cut short": after(b"30 path=package/index.js\n"),
@@ -767,6 +777,19 @@ class Hostile(Base):
         for change in ({"name": "package/c.js"}, {"size": 2}, {"offset_data": members[1].offset_data + 512}):
             with self.subTest(change=change), mock.patch.multiple(members[1], **change):
                 self.assertFalse(reader._one_reading(tar, members))
+        for fmt, target in ((tarfile.USTAR_FORMAT, "a.js"), (tarfile.GNU_FORMAT, "a" * 150), (tarfile.PAX_FORMAT, "a" * 150)):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w", format=fmt) as t:
+                link = tarfile.TarInfo("package/l")
+                link.type, link.linkname = tarfile.SYMTYPE, target
+                t.addfile(link)
+            buf.seek(0)
+            with tarfile.open(fileobj=buf) as t:
+                members = t.getmembers()
+            with self.subTest(fmt=fmt):
+                self.assertTrue(reader._one_reading(buf.getvalue(), members))
+                members[0].linkname = "b.js"
+                self.assertFalse(reader._one_reading(buf.getvalue(), members))
         self.assertEqual(reader._records(b"8 a=bcd\n6 b=c\n"), {b"a": b"bcd", b"b": b"c"})
         for body in (b"9 a=bcd\n", b"08 a=bcd\n", b"8 a=bcd\n\n", b"8 a=bcd\n8 a=bcd\n", b"8 a=b\0d\n", b"7 a=bcd"):
             self.assertIsNone(reader._records(body), body)

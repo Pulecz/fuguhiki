@@ -111,8 +111,13 @@ class Package:
 
     @property
     def pins(self):
-        """The hashes the lockfile pins, as the reader log keeps them."""
+        """The hashes the lockfile pins."""
         return sorted({digest for _, digest in self.files})
+
+    @property
+    def listed(self):
+        """[[URL, hash]] of the files the lockfile lists, as the reader log keeps them."""
+        return [list(file) for file in sorted(set(self.files))]
 
 
 @dataclasses.dataclass
@@ -182,7 +187,8 @@ def added(repo, base, head):
             if registry not in REGISTRIES:
                 notes[f"{lockfile}: {registry} is not read (D-195)"] += 1
                 continue
-            found.extend(Package(registry, name, v, rel, tuple(pinned.get((name, v), ())), (name, v) in moved)
+            found.extend(Package(registry, name, v, rel, tuple(pinned.get(fast.locked_key(registry, name, v), ())),
+                                 (name, v) in moved)
                          for v in sorted(new[name]))
         notes[f"{lockfile}: at a changed version, only added names are read (D-195)"] += sum(
             1 for name in set(new) & set(old) if new[name] - old[name])
@@ -235,12 +241,17 @@ def _json(url):
         raise ReaderError(f"{urllib.parse.urlsplit(url).netloc}: not JSON ({type(exc).__name__})") from None
 
 
+def _listed(file):
+    """A file of PyPI's as a uv.lock lists it: its URL and its hash, which belong together (D-239)."""
+    return str(file.get("url")), f"sha256:{file['digests']['sha256']}"
+
+
 def metadata(pkg):
     """{archives: [{url, filename, integrity | sha256, part}], facts, others} for the package's files, or None when that
     version is gone. From PyPI both the wheel an install here takes and the sdist are read: a payload in one of them
     only is invisible in the other (D-233). `others` counts the version's files that are not read; `tied` says that
-    two of them are as good for an install here, so which one it takes is not known (D-236). `installs` is the hash of
-    the file that an install here takes when it may take any of them (D-238)."""
+    two of them are as good for an install here, so which one it takes is not known (D-236). `installs` is the
+    file that an install here takes when it may take any of them (D-238), and `known` holds all of them."""
     if pkg.registry == fast.NPM:
         body = _json(f"{fast.NPM_REGISTRY}{urllib.parse.quote(pkg.name, safe='@')}")
         meta = ((body or {}).get("versions") or {}).get(pkg.version)
@@ -271,8 +282,8 @@ def metadata(pkg):
     return {"archives": [{"url": u["url"], "filename": str(u["filename"]), "sha256": u["digests"]["sha256"],
                           "part": part if len(picked) > 1 else ""} for part, u in picked],
             "tied": len(best) == 2 and best[0] == best[1] or not best and len(sdists) > 1,
-            "others": len(urls) - len(picked), "known": {f"sha256:{u['digests']['sha256']}" for u in urls},
-            "installs": f"sha256:{(picked[0] if best else picked[-1])[1]['digests']['sha256']}",
+            "others": len(urls) - len(picked), "known": {_listed(u) for u in urls},
+            "installs": _listed((picked[0] if best else picked[-1])[1]),
             "facts": {"description": str(info.get("summary") or ""), "homepage": str(info.get("home_page") or ""),
                       "repository": json.dumps(info.get("project_urls") or {}, sort_keys=True),
                       "uploaded": str(picked[0][1].get("upload_time_iso_8601") or ""),
@@ -409,8 +420,8 @@ def _one_reading(tar, members):
     """Whether npm, uv and pip see the members that Python's tarfile sees (D-237). A tar has several places for a name
     and for a size, and the programs differ in which one wins; one that takes a file for an empty entry reads the
     file's bytes as the next headers. So the raw headers are walked here from the first byte on, only plain ones are
-    taken, and each must give the name, the size and the place that Python gives (D-238). Checked against npm's own tar
-    code on damaged archives (journals 0186, 0187)."""
+    taken, and each must give the name, the size, the place and the link's target that Python gives (D-238, D-239).
+    Checked against npm's own tar code on damaged archives (journals 0186, 0187)."""
     at = 0
     for info in members:
         extra = {}
@@ -433,7 +444,8 @@ def _one_reading(tar, members):
                 records = None if b"\0" in text else {b"path" if kind == b"L" else b"linkpath": text}
             else:
                 records = _records(text)
-            if size > 1 << 20 or head[157] or records is None or kind == b"g" and set(records) - {b"comment"} \
+            if size > 1 << 20 or head[157] or records is None or records.keys() & extra.keys() \
+                    or kind == b"g" and set(records) - {b"comment"} \
                     or any(key not in RECORD_KEYS and not key.startswith((b"SCHILY.", b"LIBARCHIVE.")) for key in records):
                 return False
             extra |= records
@@ -443,6 +455,7 @@ def _one_reading(tar, members):
         if not file and not link and kind not in (b"\0", b"3", b"4", b"5", b"6") \
                 or not link and (head[157] or b"linkpath" in extra) \
                 or prefix and (b"path" in extra or head[257:265] != b"ustar\x0000") \
+                or link and extra.get(b"linkpath", head[157:257].rstrip(b"\0")) != info.linkname.encode(errors="replace") \
                 or file and name.endswith(b"/") or (info.size, info.offset_data) != (size, body) \
                 or (name if file else name.rstrip(b"/")) != info.name.encode(errors="replace"):
             return False
@@ -558,13 +571,13 @@ def fetch(pkg, work):
     if meta is None:
         return None, "version gone"
     pinned = set(pkg.pins)
-    if pinned - meta.get("known", pinned):
+    if set(pkg.files) - meta.get("known", set(pkg.files)):
         return None, "the lockfile pins a file the registry does not hold for this version"
     if not all(_registry_url(archive["url"]) for archive in meta["archives"]):
         return None, "the registry names a file on another host"
     if meta.get("tied"):
         return None, "two files of this version fit this machine equally well"
-    if pkg.registry == fast.PYPI and meta["installs"] not in pinned:
+    if pkg.registry == fast.PYPI and meta["installs"] not in pkg.files:
         return None, "the lockfile does not list the file that fits this machine best, or it lists the version twice"
     tree = pathlib.Path(tempfile.mkdtemp(prefix="pkg-", dir=work))
     done, why = _fetch_into(tree, meta, pinned)
@@ -828,10 +841,10 @@ NOT_READ = "NOT READ"
 
 
 def read_before(st, name):
-    """{(registry, name, version, hashes)} the project's reader log holds an OK or a flagged reading of: not read again
-    while the lockfile pins the same files (D-235)."""
-    return {(r["registry"], r["package"], r["version"], tuple(r.get("pins") or ())) for r in st.reviews(name, log=LOG)
-            if r.get("status") == invoke.OK or r.get("flagged")}
+    """[[registry, name, version, files]] the project's reader log holds an OK or a flagged reading of: not read again
+    while the lockfile lists the same files, each with its URL (D-235, D-239)."""
+    return [[r["registry"], r["package"], r["version"], r.get("listed")] for r in st.reviews(name, log=LOG)
+            if r.get("status") == invoke.OK or r.get("flagged")]
 
 
 def plan(st, prof, base, head):
@@ -839,7 +852,7 @@ def plan(st, prof, base, head):
     base_sha, head_sha = review.resolve_range(prof.repo, base, head)
     found, notes = added(prof.repo, base_sha, head_sha)
     done = read_before(st, prof.name)
-    todo = [p for p in found if p.moved or (p.registry, p.name, p.version, tuple(p.pins)) not in done]
+    todo = [p for p in found if p.moved or [p.registry, p.name, p.version, p.listed] not in done]
     return todo, len(found) - len(todo), notes
 
 
@@ -859,7 +872,7 @@ def run(st, prof, base, head, model, timeout=TIMEOUT, claude="claude", wrap=revi
             started = time.monotonic()
             row = {"run": run_id, "base": base_sha, "head": head_sha, "model": model, "fuguhiki": __version__,
                    "part": i, "parts": len(todo), "registry": pkg.registry, "package": pkg.name,
-                   "version": pkg.version, "lockfile": pkg.lockfile, "pins": pkg.pins, "flagged": False, "finding_id": None}
+                   "version": pkg.version, "lockfile": pkg.lockfile, "listed": pkg.listed, "flagged": False, "finding_id": None}
             fetched, why = fetch(pkg, work)
             if fetched is None:
                 row.update(status=NOT_READ, verdict=None, why=why)

@@ -36,6 +36,8 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
 - The review of those found 6 in the last fix (T-150, D-238, journal 0187). What a user notices:
   - `own review --packages` says NOT READ when `uv.lock` does not list the PyPI file that fits this machine best, or lists
     a version twice, and for an npm package without a `package.json`.
+- The review of that fix found 3 more (T-151, D-239, journal 0188): a hash in `uv.lock` counts only for the URL it stands
+  with, and a link in a tar only for the target its raw headers name.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
   asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's

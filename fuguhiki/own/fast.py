@@ -449,10 +449,15 @@ def file_urls(registry, text):
     return found
 
 
+def locked_key(registry, name, version):
+    """What `locked_files` files a package under: PyPI has several spellings of one name and of one version (D-239)."""
+    return (_normal(PYPI, name), _version(version)) if registry == PYPI else (name, version)
+
+
 def locked_files(registry, text):
-    """{(name, version): [(URL, hash)]} a lockfile pins for each npm or PyPI package: npm's `integrity`, uv's
+    """{locked_key(...): [(URL, hash)]} a lockfile pins for each npm or PyPI package: npm's `integrity`, uv's
     `sha256:...` of each file. A PyPI version that is listed twice, from two sources, reads as none: which one uv
-    installs is not known here (D-238)."""
+    installs is not known here (D-238). So does one with a file that has no URL or no hash (D-239)."""
     found, seen = {}, set()
     if registry == NPM:
         def add(name, pkg):
@@ -462,9 +467,10 @@ def locked_files(registry, text):
     elif registry == PYPI:
         for pkg in _toml_packages(text):
             wheels = pkg.get("wheels") if isinstance(pkg.get("wheels"), list) else []
-            files = [f for f in [pkg.get("sdist"), *wheels] if isinstance(f, dict) and isinstance(f.get("hash"), str)]
-            key = str(pkg.get("name")), str(pkg.get("version"))
-            found[key] = [] if key in seen else [(str(f.get("url")), f["hash"]) for f in files]
+            files = [f if isinstance(f, dict) else {} for f in ([pkg["sdist"]] if "sdist" in pkg else []) + wheels]
+            whole = all(isinstance(f.get("url"), str) and isinstance(f.get("hash"), str) for f in files)
+            key = locked_key(PYPI, str(pkg.get("name")), str(pkg.get("version")))
+            found[key] = [(f["url"], f["hash"]) for f in files] if whole and key not in seen else []
             seen.add(key)
     return {key: files for key, files in found.items() if files}
 

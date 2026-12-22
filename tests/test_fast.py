@@ -433,11 +433,15 @@ class Pass(unittest.TestCase):
         """The hash that one of them lists may be the clean file, while uv installs what the other lists."""
         def table(source, digest):
             return (f'[[package]]\nname = "a"\nversion = "1"\nsource = {{ registry = "{source}" }}\n'
-                    f'wheels = [{{ url = "u", hash = "sha256:{digest}" }}, {{ url = "no hash" }}]\n')
+                    f'wheels = [{{ url = "u", hash = "sha256:{digest}" }}]\n')
         one, two = table("https://pypi.org/simple", "aa"), table("https://corp.example/simple", "bb")
-        self.assertEqual(fast.locked_files(fast.PYPI, one), {("a", "1"): [("u", "sha256:aa")]})
-        for text in (one + two, two + one, one + two + one):
-            self.assertEqual(fast.locked_files(fast.PYPI, text), {})
+        key = fast.locked_key(fast.PYPI, "A", "1.0")
+        self.assertEqual(fast.locked_files(fast.PYPI, one), {key: [("u", "sha256:aa")]})
+        spelled = two.replace('"a"', '"A"').replace('"1"', '"1.0.0"')   # the same name and version for PyPI (D-239)
+        for text in (one + two, two + one, one + two + one, one + spelled,
+                     one.replace("}]", '}, { url = "no hash" }]'), one.replace("}]", '}, { hash = "sha256:cc" }]'),
+                     one.replace("}]", "}, 7]"), one + 'sdist = "x"\n'):
+            self.assertEqual(fast.locked_files(fast.PYPI, text), {}, text)
 
     def test_the_name_of_a_pypi_file_is_the_one_that_is_fetched(self):   # D-236
         def hits(url):
