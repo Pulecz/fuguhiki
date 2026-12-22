@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -830,6 +831,13 @@ class Live(Base):
         self.assertEqual([(f["file"], f["lines"][0].split()[0]) for f in by["eslint"].findings],
                          [("web/app.js", "no-eval")])
         self.assertTrue(all(c.version not in ("", "unknown") for c in checks))
+
+    def test_a_long_line_does_not_hold_the_count_of_silenced_lines(self):   # D-235
+        (self.tmp / "x.sh").write_text("# shellcheck a " * 20_000 + "\n#shellcheck source=/dev/null  disable=SC1\n"
+                                       "# disable= shellcheck \n")
+        started = time.monotonic()
+        self.assertEqual(floor.silenced(self.tmp, ["x.sh"], *floor.SHELLCHECK_QUIET), 1)
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_the_tree_cannot_silence_a_scanner(self):   # D-230
         repo = make_repo(self.tmp)

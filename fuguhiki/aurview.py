@@ -69,10 +69,12 @@ def last_viewed(repo, record):
 
 
 def unseen(skipped):
-    """A finding for each file makepkg runs whose content the scanner was not given (D-234)."""
-    return [{"id": "FUGUHIKI-UNSEEN", "severity": "critical", "category": "fuguhiki",
-             "title": f"{path}: {why}; the scanner did not see what makepkg will run"}
-            for path, why in skipped if path == "PKGBUILD" or path.endswith(".install")]
+    """A finding for each entry whose content the scanner was not given (D-234). `install=` takes any name and a PKGBUILD
+    can source any file, so no name makes an entry harmless; the two that makepkg reads by name are critical."""
+    return [{"id": "FUGUHIKI-UNSEEN", "category": "fuguhiki",
+             "severity": "critical" if path == "PKGBUILD" or path.endswith(".install") else "high",
+             "title": f"{path}: {why}; the scanner did not see it, and makepkg may run it"}
+            for path, why in skipped]
 
 
 def check_package(name, repo, db, scanner=pkgtree.SCANNER):

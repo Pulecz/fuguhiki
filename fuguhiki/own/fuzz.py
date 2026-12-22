@@ -52,8 +52,8 @@ CAUSE = re.compile(r"panicked at |SUMMARY: |ERROR: libFuzzer: ")
 # Where the crash report starts: a panic, a sanitizer's `==pid==ERROR:` header, or libFuzzer's own. A place is looked
 # for only from here on: before it, libFuzzer's NEW_FUNC lines name every function the run newly covered (T-102).
 REPORT = re.compile(r"panicked at |==\d+==\s*ERROR: |SUMMARY: |ERROR: libFuzzer: ")
-STATS = {"inputs": re.compile(r"stat::number_of_executed_units:\s*(\d+)"),
-         "per_second": re.compile(r"stat::average_exec_per_sec:\s*(\d+)")}
+STATS = {"inputs": re.compile(r"stat::number_of_executed_units:\s*(\d{1,18})"),
+         "per_second": re.compile(r"stat::average_exec_per_sec:\s*(\d{1,18})")}
 REPRODUCER = re.compile(r"(crash|leak|oom|timeout)-[A-Za-z0-9_.-]{1,100}")
 REPRODUCER_MAX = 64 << 20   # libFuzzer's inputs are a megabyte at most unless a target raises it
 SOURCE_MAX = 16 << 20

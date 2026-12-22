@@ -198,7 +198,8 @@ def tool_calls(events):
     return calls
 
 
-_NUMBERED = re.compile(r"^ *(\d+)(?:\t|\u2192)", re.M)
+_NUMBERED = re.compile(r"^ *(\d{1,9})(?:\t|\u2192)", re.M)
+_UNNUMBERED = (".ipynb", ".pdf")   # Read shows these without numbers: one at the start of a line is the file's own
 
 
 def paths_read(events):
@@ -231,7 +232,8 @@ def lines_read(events):
             if not isinstance(part, dict):
                 continue
             if part.get("type") == "tool_use" and part.get("name") == "Read" and isinstance(part.get("input"), dict):
-                asked[part.get("id")] = part["input"].get("file_path")
+                path = str(part["input"].get("file_path") or "")
+                asked[part.get("id")] = "" if path.lower().endswith(_UNNUMBERED) else path
             elif part.get("type") == "tool_result" and asked.get(part.get("tool_use_id")) and not part.get("is_error"):
                 text = part.get("content")
                 if isinstance(text, list):

@@ -378,6 +378,14 @@ class NamesTheAuthorChose(Base):
                 self.assertEqual(self.combined(own, "b.js", f"{own} was not read"), report.INCONCLUSIVE)
         self.assertEqual(self.combined("outside the diff/x.js", None, "outside the diff/x.js"), report.INCONCLUSIVE)
 
+    def test_a_path_cited_as_git_printed_it(self):   # D-235
+        for own, other, cited in (("\u00e9 outside the diff/x.sh", None, '"b/\\303\\251 outside the diff/x.sh"'),
+                                  ("src/\u00e9.sh", "251.sh", "src/\\303\\251.sh"),
+                                  ("src/\u00e9.sh", "251.sh", "src/\u00e9.sh"),
+                                  ("src/\u00e9.sh", "b.sh", "src/\\303\\251.sh is in part 2")):
+            with self.subTest(own=own, cited=cited):
+                self.assertEqual(self.combined(own, other, cited), report.INCONCLUSIVE)
+
     def test_an_own_file_called_another_parts(self):
         self.assertEqual(self.combined("a.py", "b.py", "a.py is in part 2, reviewed separately"), report.INCONCLUSIVE)
 

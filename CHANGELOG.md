@@ -20,7 +20,13 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
     was not a full reading.
   - `own fuzz` follows no link that the fuzzed code left behind, and fetches crates without the tree's cargo
     configuration.
-  - `aur-view` reports a PKGBUILD that is a symlink.
+  - `aur-view` reports each file that the scanner did not see: a symlink, or one over the size limit.
+- The review of those fixes found 26 more, fixed the same way (T-147, D-235, journal 0184). What a user notices:
+  - `own fast` also blocks a package from any other web address, one that leaves its registry for a git source, and a
+    lockfile that is a symlink.
+  - `own review --packages` reads the wheel that installs on this machine, and calls a package read only when the log of
+    the call shows that what runs first was read. Its notes give counts and no names.
+  - `own review` shows a script full of control bytes instead of calling it a binary.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
   asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's

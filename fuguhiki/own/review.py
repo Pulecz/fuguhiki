@@ -40,6 +40,7 @@ TOKENS_PER_KB = 550   # input tokens per KB of prompt text (S0), for --plan only
 SPIKES = "spikes/"                            # throwaway code (rule 3): left out whole, and the count is said
 CLAIM_DIRS = ("docs/", "bench/results/")     # prose and recorded numbers; code in them is reviewed (D-231)
 PROSE = (".md", ".markdown", ".txt", ".rst", ".adoc", ".org", ".csv", ".tsv", ".log")
+READ_BY_A_BUILD = re.compile(r"(requirements|constraints)[\w.-]*\.txt|cmakelists\.txt|meson_options\.txt")   # no prose
 RESULTS = (".json", ".jsonl")                # a claim under bench/results/ only: a package.json in docs/ is code
 AGENT_FILES = ("claude.md", "agents.md")
 LICENCE = re.compile(r"(?i)(licen[cs]e|copying)(-[a-z0-9+-]+(\.[0-9]+)*)?(\.(md|txt|rst))?")   # a dot before digits only
@@ -63,6 +64,8 @@ def is_claim(path):
     if path.startswith(SPIKES) or parts[-1].lower() in AGENT_FILES:
         return True
     if path.startswith(CLAIM_DIRS) or ".claude" in parts[:-1]:
+        if READ_BY_A_BUILD.fullmatch(name.rsplit("/", 1)[-1]):
+            return False
         return name.endswith(PROSE) or path.startswith("bench/results/") and name.endswith(RESULTS)
     return len(parts) == 1 and name.endswith(".md") and name != "readme.md"
 
@@ -152,17 +155,43 @@ def file_diff(repo, base, head, path, attr_source):
     argv = [f"--attr-source={attr_source}", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
     out = _git(repo, *argv, base, head, "--", path, env=env)
     if BINARY.search(out):   # one NUL byte is enough for git to show nothing: what is text for the rest is shown
-        out = _git(repo, *argv, "--text", base, head, "--", path, env=env)
-        body = out[:SAMPLE]
-        odd = sum(1 for b in body if b < 32 and b not in b"\t\n\r\f\x1b" or b == 127)
-        if odd > len(body) / 100:
+        old, new = (_side(repo, rev, path) for rev in (base, head))
+        if new is None or not _is_text(new) and not _runs(repo, head, path, new):
             return None
-        out = out.replace(b"\0", b"\\x00")
+        # a binary that was replaced is not worth its bytes: then the file is shown as a new one
+        out = _git(repo, *argv, "--text", base if old is None or _is_text(old) else attr_source, head, "--", path, env=env)
+        out = CONTROLS.sub(lambda m: b"\\x%02x" % m[1][0] + (b"{%d times}" % len(m[0]) if len(m[0]) > 1 else b""), out)
     return out.decode(errors="backslashreplace")
 
 
 BINARY = re.compile(rb"^Binary files .* differ$", re.M)
+CONTROLS = re.compile(rb"([\x00-\x08\x0b\x0e-\x1a\x1c-\x1f\x7f])\1*")
 SAMPLE = 200_000
+PROGRAMS = (b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\0asm")
+CODE_NAME = re.compile(r"\.(py|pyw|pth|sh|bash|zsh|fish|js|mjs|cjs|ts|tsx|jsx|rs|go|c|h|cpp|hpp|cs|java|rb|pl|php|lua|ps1|bat"
+                       r"|cmd|toml|ya?ml|json|html?|css|gd|mk|cfg|ini|service|install)$|(^|/)(makefile|pkgbuild|justfile)$", re.I)
+
+
+def _side(repo, rev, path):
+    try:
+        return _git(repo, "cat-file", "blob", f"{rev}:{path}")
+    except ReviewError:
+        return None   # not there on that side
+
+
+def _is_text(data):
+    """At most one byte in a hundred of its start is a control character no text holds."""
+    body = data[:SAMPLE]
+    return len(CONTROLS.sub(b"", body)) >= len(body) * 99 / 100
+
+
+def _runs(repo, rev, path, data):
+    """Whether a file full of control bytes still runs as a script: a shell skips NULs, so a page of them in a comment
+    makes no program unreadable (D-235). A compiled program stays a binary; the stamp counts those."""
+    if data.startswith(PROGRAMS):
+        return False
+    entry = _git(repo, "ls-tree", rev, "--", path, env=dict(gitrange.git_env(), GIT_LITERAL_PATHSPECS="1"))
+    return data.startswith(b"#!") or bool(CODE_NAME.search(path)) or entry.startswith(b"100755")
 
 
 @dataclasses.dataclass

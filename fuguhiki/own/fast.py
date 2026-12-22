@@ -140,9 +140,9 @@ MODULE_MODE = b"160000"   # a submodule: a commit of another repo, no content he
 
 
 def staged(top, env):
-    """Paths the index adds or changes against HEAD (or against nothing before the first commit), deletions and
-    symbolic links left out: a link's blob is its target's path, never content of its own, and the target is checked
-    when it is staged itself (D-213)."""
+    """(base, paths, links): what the index adds or changes against HEAD (or against nothing before the first commit),
+    deletions left out, symbolic links apart: a link's blob is its target's path, never content of its own, and the
+    target is checked when it is staged itself (D-213)."""
     base = "HEAD" if _git(top, env, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0 else \
         _git(top, env, "hash-object", "-t", "tree", "/dev/null").stdout.decode().strip()
     out = _git(top, env, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
@@ -152,14 +152,22 @@ def staged(top, env):
         fields.pop()
     if len(fields) % 2:
         raise FastError("git diff --raw printed an entry without its path")
-    paths = []
+    paths, links = [], []
     for header, path in zip(fields[0::2], fields[1::2]):
         modes = header.lstrip(b":").split(b" ")
         if len(modes) < 2 or not header.startswith(b":"):
             raise FastError(f"git diff --raw printed an unexpected entry: {header[:60]!r}")
-        if modes[1] not in (LINK_MODE, MODULE_MODE):
-            paths.append(path.decode("utf-8", "surrogateescape"))
-    return base, paths
+        if modes[1] != MODULE_MODE:
+            (links if modes[1] == LINK_MODE else paths).append(path.decode("utf-8", "surrogateescape"))
+    return base, paths, links
+
+
+def linked_lockfiles(links):
+    """A hit for each staged link with a lockfile's or a manifest's name: the package manager follows it, and its target
+    is checked under the target's own name, which names no registry (D-235)."""
+    named = {rel: VETTED.get(name) or MANIFESTS.get(name) for rel in links for name in [pathlib.PurePosixPath(rel).name]}
+    return [Hit("package", f"{registry}:{rel}", f"package: {rel} is a link: what it installs is not checked")
+            for rel, registry in named.items() if registry]
 
 
 def _blob(top, env, spec):
@@ -308,14 +316,17 @@ def fetch(url):
 
 
 def _npm_entries(text, each):
-    """Calls each(name, entry) for every installed package of a package-lock.json: lockfileVersion 2 and 3 `packages`,
-    1 `dependencies`, nested ones too. A link (a workspace member) is left out."""
+    """Calls each(name, entry) for every installed package of a package-lock.json: `packages` (lockfileVersion 2 and 3)
+    and `dependencies` (1 and 2), nested ones too; a client reads one of the two, so both count (D-235). A link (a
+    workspace member) is left out. `dependencies` writes a source that is no version into `version`."""
     try:
         data = json.loads(text) if text.strip() else {}
         if not isinstance(data, dict):
             return
         listed = data.get("packages")
-        for path, pkg in listed.items() if isinstance(listed, dict) else ():
+        if listed is not None and not isinstance(listed, dict):
+            raise ValueError("`packages` is not a table")
+        for path, pkg in (listed or {}).items():
             if path and isinstance(pkg, dict) and not pkg.get("link"):
                 name = pkg.get("name")
                 each(name if isinstance(name, str) else path.rsplit("node_modules/", 1)[-1], pkg)
@@ -325,10 +336,15 @@ def _npm_entries(text, each):
                 if isinstance(pkg, dict):
                     version = pkg.get("version")   # `npm:real@1.0` under an alias
                     alias = re.fullmatch(r"npm:(.+)@([^@]+)", version) if isinstance(version, str) else None
-                    each(*((alias[1], dict(pkg, version=alias[2])) if alias else (name, pkg)))
+                    if alias:
+                        each(alias[1], dict(pkg, version=alias[2]))
+                    elif isinstance(version, str) and re.search(r"[:/]", version):
+                        if not version.startswith("file:"):   # a workspace member, or a folder of this disk
+                            each(name, dict(pkg, version=None, resolved=version))
+                    else:
+                        each(name, pkg)
                     walk(pkg.get("dependencies"))
-        if not listed:
-            walk(data.get("dependencies"))
+        walk(data.get("dependencies"))
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise FastError(f"cannot read a staged package-lock.json: {exc}") from None
 
@@ -356,33 +372,73 @@ def _npm_tarball(name, version):
     return f"{NPM_REGISTRY}{name}/-/{name.rsplit('/', 1)[-1]}-{version}.tgz"
 
 
+PEP440 = re.compile(r"v?(?:(\d+)!)?(\d+(?:\.\d+)*)(?:[-_.]?(alpha|beta|preview|pre|rc|a|b|c)[-_.]?(\d*))?"
+                    r"(?:-(\d+)|([-_.]?(?:post|rev|r))[-_.]?(\d*))?([-_.]?dev[-_.]?(\d*))?(?:\+([a-z0-9]+(?:[-_.][a-z0-9]+)*))?")
+SDISTS = (".tar.gz", ".zip", ".tar.bz2", ".tgz", ".tar.xz", ".tar.Z", ".tar")
+
+
+def _version(text):
+    """A PyPI version in one spelling per version (PEP 440: `2.0-beta1` is `2.0b1`, `1.0` is `1.0.0`), or the text."""
+    text = text.strip().lower()
+    match = PEP440.fullmatch(text) if len(text) < 200 else None
+    if not match:
+        return text
+    epoch, release, pre, pre_n, dash, post, post_n, dev, dev_n, local = match.groups()
+    numbers = [n.lstrip("0") or "0" for n in release.split(".")]
+    while len(numbers) > 1 and numbers[-1] == "0":
+        numbers.pop()
+    pre = {"alpha": "a", "beta": "b", "preview": "rc", "pre": "rc", "c": "rc"}.get(pre, pre)
+    return tuple(str(part) for part in (
+        (epoch or "0").lstrip("0"), ".".join(numbers), pre, pre and (pre_n.lstrip("0") or "0"),
+        (dash or post_n or "0").lstrip("0") if dash or post else None, dev and (dev_n.lstrip("0") or "0"),
+        local and re.sub(r"[-_.]", ".", local)))
+
+
+def _is_pypi_file(file, name, version):
+    """Whether a file on PyPI is one of `name` at `version`. A wheel's first two fields are its project and version; an
+    sdist's name may hold a `-` of its own, so every place to part it is tried, and both halves must match whole: as a
+    prefix, `requests_2_32_3-1.0.tar.gz` of another project reads as `requests` 2.32.3 (D-235)."""
+    if file.endswith(".whl"):
+        parts = file.split("-")
+        halves = [parts[:2]] if len(parts) in (5, 6) else []
+    else:
+        stem = next((file.removesuffix(end) for end in SDISTS if file.endswith(end)), "")
+        halves = [(stem[:i], stem[i + 1:]) for i, c in enumerate(stem) if c == "-"]
+    return any(_normal(PYPI, project) == _normal(PYPI, name) and _version(of) == _version(version)
+               for project, of in halves)
+
+
+WEB = re.compile(r"\s*https?:", re.I)
+
+
 def file_urls(registry, text):
     """{(name, version, URL)} of each npm or PyPI package whose file the lockfile fetches from somewhere other than that
     package's own place on its registry (D-232). npm and uv install what the URL gives: `lodash` `resolved` to another
     package's tarball installs the other one, under a name every check here has vetted. npm's tarball URL is fixed by
-    name and version; PyPI's holds a hash, so there the host and the file's name decide. Of the 20,773 npm and 19,652
-    PyPI files in the owner's lockfiles on 2026-12-22, all follow it."""
+    name and version; PyPI's holds a hash, so there the host and the file's name decide. A file from any other web
+    address is one too (D-235). Of the npm and PyPI files in the owner's lockfiles on 2026-12-22, none is a hit."""
     found = set()
     if registry == NPM:
         def check(name, pkg):
             url = pkg.get("resolved")
-            if isinstance(url, str) and url.startswith(NPM_REGISTRY) and \
+            if isinstance(url, str) and WEB.match(url) and \
                     urllib.parse.unquote(url) != _npm_tarball(name, pkg.get("version")):
                 found.add((name, str(pkg.get("version")), url))
         _npm_entries(text, check)
     elif registry == PYPI:
         for pkg in _toml_packages(text):
-            if not isinstance(pkg.get("source"), dict) or pkg["source"].get("registry") != PYPI_SOURCE:
+            source, name, version = pkg.get("source"), str(pkg.get("name")), str(pkg.get("version"))
+            if isinstance(source, dict) and "url" in source:   # an archive from a web address of its own
+                found.add((name, version, str(source["url"])))
+            if not isinstance(source, dict) or source.get("registry") != PYPI_SOURCE:
                 continue
-            name, version = str(pkg.get("name")), str(pkg.get("version"))
             wheels = pkg.get("wheels") if isinstance(pkg.get("wheels"), list) else []
             for file in [pkg.get("sdist"), *wheels]:
                 url = file.get("url") if isinstance(file, dict) else None
                 if file is None:
                     continue
-                last = _normal(PYPI, urllib.parse.unquote(str(url).rsplit("/", 1)[-1]).replace("+", "-"))
                 if not str(url).startswith(PYPI_FILES) or \
-                        not last.startswith(f"{_normal(PYPI, name)}-{_normal(PYPI, version.replace('+', '-'))}-"):
+                        not _is_pypi_file(urllib.parse.unquote(str(url).rsplit("/", 1)[-1]), name, version):
                     found.add((name, version, str(url)))
     return found
 
@@ -432,9 +488,12 @@ def go_sum(text):
     return found
 
 
+LOCAL_SOURCES = {"editable", "virtual", "path", "directory", "subdirectory"}   # uv's sources on this disk
+
+
 def packages(registry, text):
     """{name: {version, ...}} of the lockfile's packages from `registry`, and the names from anywhere else (a git
-    source, another registry). Local packages (a workspace member, an editable or path source) are neither."""
+    source, another registry, a URL). Local packages (a workspace member, an editable or path source) are neither."""
     if registry == NPM:
         return _npm_sources(text)
     if registry == GO:
@@ -452,8 +511,9 @@ def packages(registry, text):
                 continue
             here = source in CRATES_SOURCES
         else:
-            if not isinstance(source, dict) or "registry" not in source and "git" not in source:
+            if isinstance(source, dict) and source and set(source) <= LOCAL_SOURCES:
                 continue
+            source = source if isinstance(source, dict) else {}
             here = source.get("registry") == PYPI_SOURCE
         if here:
             found.setdefault(name, set()).add(str(pkg.get("version")))
@@ -911,19 +971,25 @@ def vet_go(item, now, reg):
 
 
 def _moved_files(top, env, base, paths):
-    """A hit for each package a staged lockfile fetches from another place than its own on the registry (D-232); one
-    HEAD's lockfile already held is not this commit's."""
+    """A hit for each package a staged lockfile fetches from another place than its own on the registry (D-232), and for
+    each that HEAD's lockfile took from the registry and this one takes from a git source or another registry (D-235).
+    What HEAD's lockfile already held is not this commit's. A new name from a git source stays a note (D-125)."""
     hits = []
     for rel in paths:
         registry = VETTED.get(pathlib.PurePosixPath(rel).name)
-        if registry not in (NPM, PYPI):
+        if registry not in (NPM, PYPI, CRATES):
             continue
-        old = file_urls(registry, (_blob(top, env, f"{base}:{rel}") or b"").decode("utf-8", "replace")) \
-            if base == "HEAD" else set()
-        new = file_urls(registry, _staged_blob(top, env, rel).decode("utf-8", "replace"))
+        old_text = (_blob(top, env, f"{base}:{rel}") or b"").decode("utf-8", "replace") if base == "HEAD" else ""
+        new_text = _staged_blob(top, env, rel).decode("utf-8", "replace")
+        moved = sorted(file_urls(registry, new_text) - file_urls(registry, old_text))
         hits += [Hit("package", f"{registry}:{name}", f"package: {rel} fetches {name} {version} from {url[:200]}, which is "
                                                       f"not {registry}'s file of that name and version")
-                 for name, version, url in sorted(new - old)]
+                 for name, version, url in moved]
+        (held, _), (_, elsewhere) = packages(registry, old_text), packages(registry, new_text)
+        before = packages(registry, old_text)[1] | {name for name, _, _ in moved}
+        hits += [Hit("package", f"{registry}:{name}", f"package: {rel} takes {name} from a source that is not {registry}, "
+                                                      f"where HEAD's took it")
+                 for name in sorted(elsewhere & set(held) - before)]
     return hits
 
 
@@ -1449,7 +1515,8 @@ def run(repo, accepted=None, get=None, now=None, cache=None, slow=False, sleep=t
     scratch = pathlib.Path(tempfile.mkdtemp(prefix="fuguhiki-fast-"))
     try:
         started = time.monotonic()
-        base, paths = staged(top, env)
+        base, paths, links = staged(top, env)
+        out.hits.extend(linked_lockfiles(links))
         out.times["index"] = time.monotonic() - started
         for part, step in (("secrets", lambda: secrets(top, env, scratch)),
                            ("shell", lambda: shell(top, env, paths, scratch)),

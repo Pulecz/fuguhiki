@@ -82,7 +82,8 @@ class Unit:
 
 
 def git_env(source=None):
-    """HOME, PATH, LANG, with the owner's git config replaced, no optional lock taken and no terminal prompt (D-038).
+    """HOME and PATH, with the owner's git config replaced, no optional lock taken and no terminal prompt (D-038). LANG
+    is always C.UTF-8: `_show` reads git's `error:` and `fatal:`, which a translated git writes in its own language.
 
     Nothing else passes: an inherited GIT_DIR, GIT_EXTERNAL_DIFF or GIT_CONFIG_* would redirect or reshape git.
     GIT_TERMINAL_PROMPT=0: a remote that answers 401 (GitHub does for a missing repo) fails at once instead of asking
@@ -93,7 +94,7 @@ def git_env(source=None):
         if not source.get(key):
             raise GitError(f"cannot run git without {key} in the environment")
     return {
-        "HOME": source["HOME"], "PATH": source["PATH"], "LANG": source.get("LANG") or "C.UTF-8",
+        "HOME": source["HOME"], "PATH": source["PATH"], "LANG": "C.UTF-8",
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0",
         "GIT_TERMINAL_PROMPT": "0",
     }
@@ -183,12 +184,16 @@ def unquote(path):
     byte outside ASCII between double quotes, escaped as in C."""
     if len(path) < 2 or path[0] != '"' or path[-1] != '"':
         return path
+    return unescape(path[1:-1])
 
+
+def unescape(text):
+    """Text with git's escapes for a path resolved, as an answer cites one: `src/\\303\\251.sh` is `src/` and an e with an acute."""
     def plain(match):
         code = match.group(1)
         return bytes([int(code, 8) & 255]) if len(code) == 3 else _ESCAPED.get(code, code)
 
-    return _ESCAPE.sub(plain, path[1:-1].encode("utf-8", "backslashreplace")).decode(errors="backslashreplace")
+    return _ESCAPE.sub(plain, text.encode("utf-8", "backslashreplace")).decode(errors="backslashreplace")
 
 
 def header_path(line):
@@ -242,8 +247,9 @@ def patch(text):
         yield "file", path, ""
 
 
-# What stands before an @ is a user name, not the host: https://github.com@evil.example/ goes to evil.example.
-_URL_HOST = re.compile(r"https?://(?:[^\s/?#]*@)?([A-Za-z0-9.\-]+)", re.IGNORECASE)
+# What stands before an @ is a user name, not the host: https://github.com@evil.example/ goes to evil.example. A
+# backslash ends the host as a slash does: https://evil.example\@github.com/ goes there too.
+_URL_HOST = re.compile(r"https?://(?:[^\s/?#\\]*@)?([A-Za-z0-9.\-]+)", re.IGNORECASE)
 
 
 def host_scan(section):

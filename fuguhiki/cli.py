@@ -542,11 +542,9 @@ def _review(args):
     return rc
 
 
-def _reader_notes(notes, indent="  "):
-    for note in notes[:5]:
-        say(f"{indent}{note}")
-    if len(notes) > 5:
-        say(f"{indent}... and {len(notes) - 5} more not read")
+def _reader_notes(notes):
+    for note, n in sorted(notes.items()):
+        say(f"  {n} package(s) not read: {note}")
 
 
 def _packages(args, base, head, claude="claude", wrap=None):
@@ -563,7 +561,7 @@ def _packages(args, base, head, claude="claude", wrap=None):
             by = collections.Counter(p.registry for p in todo)
             say(f"{prof.name} {_span(base, head)}: {len(todo)} package(s) to read, one call each "
                   f"({', '.join(f'{r} {n}' for r, n in sorted(by.items())) or 'none'}); {skipped} read before; "
-                  f"{len(notes)} not read")
+                  f"{sum(notes.values())} not read")
             _reader_notes(notes)
             m = review.measured(st, args.model, log=reader.LOG)
             say("  " + (review.size_line(m, len(todo), args.model) if m else
@@ -579,7 +577,7 @@ def _packages(args, base, head, claude="claude", wrap=None):
     for row in rows:
         total = invoke.add_tokens(total, row.get("tokens"))
         if row["status"] == reader.NOT_READ:
-            say(f"  package {row['part']}/{row['parts']} {row['registry']}: NOT READ ({row['why']})")
+            say(f"  package {row['part']}/{row['parts']} {row['registry']}: NOT READ ({row['why'].split(':')[0]})")
             continue
         stop = " (stop, D-193)" if row["stop"] else ""
         flag = f"; FLAGGED{stop}, finding {row['finding_id']}" if row["flagged"] else ""
@@ -800,7 +798,7 @@ def _sweep(args, claude="claude", wrap=None):
                 rc = 1
                 continue
             if todo or notes:
-                say(f"    added packages: {len(todo)} to read, {skipped} read before, {len(notes)} not read "
+                say(f"    added packages: {len(todo)} to read, {skipped} read before, {sum(notes.values())} not read "
                       f"(`own review --packages --range {item.base[:12]}..{item.head[:12]}`, D-195)")
     todo = [i for i in items if i.uncovered and not i.note]
     planned = sum(i.estimate for i in todo)

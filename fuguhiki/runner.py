@@ -246,15 +246,16 @@ def _covers(path, files):
 
 def _names_own(entry, own):
     """True when the entry names a file this very call was given: then it is material not read, whatever else it says."""
-    text = str(entry)
+    text = gitrange.unescape(str(entry))
     return any(_covers(p, own) for p in _PATH.findall(text)) or any(
         re.search(rf"(?<![\w./-]){re.escape(f)}(?![\w/-])", text) for f in own)
 
 
 def _not_given(entry, multi_part, own=frozenset(), siblings=frozenset()):
     """The phrases are looked for outside the file names, which the commit's author chose: a directory called `outside
-    the diff` says nothing (D-229). An entry that names a file of this call never counts as "in the other parts"."""
-    text = str(entry)
+    the diff` says nothing (D-229). An entry that names a file of this call never counts as "in the other parts". The
+    entry may cite a path as git printed it, escaped (D-235)."""
+    text = gitrange.unescape(str(entry))
     names = {name for f in own | siblings for name in (f, *f.split("/")) if " " in name}
     for name in sorted(names, key=len, reverse=True):
         text = text.replace(name, "")
@@ -269,7 +270,7 @@ def _in_sibling(entry, sibling_files, own=frozenset()):
     """An unexamined entry that names only files another chunk of the same commit holds: that file is reviewed in its
     own call (T-037, D-082). An entry with no path, or any path covering no sibling file, is kept, and so is one that
     also names a file of this call: `src/a.py` ends another chunk's `x/src/a.py` too (D-229)."""
-    paths = _PATH.findall(str(entry))
+    paths = _PATH.findall(gitrange.unescape(str(entry)))
     return bool(paths) and not _names_own(entry, own) and all(_covers(p, sibling_files) for p in paths)
 
 

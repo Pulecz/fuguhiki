@@ -351,6 +351,14 @@ class Run(unittest.TestCase):
         self.assertTrue(out.reasons[0].startswith("claude exited 1"), out.reasons)
         self.assertTrue(any("error_max_structured_output_retries" in r for r in out.reasons), out.reasons)
 
+    def test_line_numbers_are_the_read_tools_own(self):   # D-235
+        def log(path, text):
+            return [{"message": {"content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": path}}]}},
+                    {"message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": text}]}}]
+        self.assertEqual(invoke.lines_read(log("a.py", "     1\tx\n     2\ty\n")), {"a.py": {1, 2}})
+        self.assertEqual(invoke.lines_read(log("a.py", "9" * 5000 + "\tx\n")), {"a.py": set()})
+        self.assertEqual(invoke.lines_read(log("a.IPYNB", "1\tx\n2\ty\n")), {})
+
 
 if __name__ == "__main__":
     unittest.main()

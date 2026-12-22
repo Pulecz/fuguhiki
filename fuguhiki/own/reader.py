@@ -8,16 +8,20 @@ stop by the reviewing model's safeguards (D-193), is one HIGH finding. Nothing h
 
 import base64
 import bz2
+import collections
+import contextlib
 import dataclasses
 import datetime
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import lzma
 import os
 import pathlib
 import posixpath
+import re
 import secrets
 import sys
 import tarfile
@@ -103,6 +107,12 @@ class Package:
     version: str
     lockfile: str
     files: tuple = dataclasses.field(default=(), compare=False)   # [(URL, hash)] the lockfile pins
+    moved: bool = dataclasses.field(default=False, compare=False)   # it fetches a file that is not this package's (D-235)
+
+    @property
+    def pins(self):
+        """The hashes the lockfile pins, as the reader log keeps them."""
+        return sorted({digest for _, digest in self.files})
 
 
 @dataclasses.dataclass
@@ -150,10 +160,12 @@ def _blob(repo, rev, path):
 
 def added(repo, base, head):
     """([Package], notes): the npm and PyPI packages that `base..head` adds to its lockfiles, at the versions head
-    pins, and the names it adds that the reader does not read (another registry, a git source), as notes."""
-    found, notes = [], []
+    pins, and how many it adds that the reader does not read, counted per kind of lockfile and reason. The notes are
+    printed where a model session reads them, and a path or a name in a lockfile is its author's text (D-065)."""
+    found, notes = [], collections.Counter()
     for rel in review.changed_files(repo, base, head):
-        registry = fast.VETTED.get(pathlib.PurePosixPath(rel).name)
+        lockfile = pathlib.PurePosixPath(rel).name
+        registry = fast.VETTED.get(lockfile)
         if registry is None:
             continue
         old_text = (_blob(repo, base, rel) or b"").decode("utf-8", "replace")
@@ -162,18 +174,19 @@ def added(repo, base, head):
             old, _ = fast.packages(registry, old_text)
             new, elsewhere = fast.packages(registry, new_text)
             pinned = fast.locked_files(registry, new_text)
+            moved = {(name, version) for name, version, _ in fast.file_urls(registry, new_text)}
         except fast.FastError as exc:
             raise ReaderError(f"{rel}: {exc}") from None
-        notes.extend(f"not read: {rel} {other} (not from {registry})" for other in sorted(elsewhere))
+        notes[f"{lockfile}: not from {registry}"] += len(elsewhere)
         for name in sorted(set(new) - set(old)):
             if registry not in REGISTRIES:
-                notes.append(f"not read: {rel} {registry} {name} (D-195)")
+                notes[f"{lockfile}: {registry} is not read (D-195)"] += 1
                 continue
-            found.extend(Package(registry, name, v, rel, tuple(pinned.get((name, v), ()))) for v in sorted(new[name]))
-        moved = sum(1 for name in set(new) & set(old) if new[name] - old[name])
-        if moved:
-            notes.append(f"not read: {rel} {moved} package(s) at a changed version: only added names are read (D-195)")
-    return found, notes
+            found.extend(Package(registry, name, v, rel, tuple(pinned.get((name, v), ())), (name, v) in moved)
+                         for v in sorted(new[name]))
+        notes[f"{lockfile}: at a changed version, only added names are read (D-195)"] += sum(
+            1 for name in set(new) & set(old) if new[name] - old[name])
+    return found, +notes
 
 
 # --- the registries (D-192: D-146's reads) ---------------------------------------------------------------------------
@@ -195,7 +208,8 @@ class _SameHosts(urllib.request.HTTPRedirectHandler):
 def get(url, limit):
     """The body, or None for a 404. Over `limit` bytes raises ReaderError; so does no answer, or another host's URL."""
     if not _registry_url(url):
-        raise ReaderError(f"{url}: not a registry's https URL (D-233)")
+        raise ReaderError("a URL that is not a registry's over https (D-233)")
+    host = urllib.parse.urlsplit(url).netloc   # the errors are printed, and the rest of the URL names a package (D-065)
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
     try:
         with urllib.request.build_opener(_SameHosts).open(request, timeout=NET_TIMEOUT) as response:
@@ -203,11 +217,11 @@ def get(url, limit):
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
-        raise ReaderError(f"{url}: HTTP {exc.code}") from None
+        raise ReaderError(f"{host}: HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError) as exc:
-        raise ReaderError(f"{url}: no answer ({exc})") from None
+        raise ReaderError(f"{host}: no answer ({type(exc).__name__})") from None
     if len(data) > limit:
-        raise ReaderError(f"{url}: more than {limit:,} bytes (D-192)")
+        raise ReaderError(f"{host}: more than {limit:,} bytes (D-192)")
     return data
 
 
@@ -218,7 +232,7 @@ def _json(url):
     try:
         return json.loads(data)
     except (ValueError, RecursionError) as exc:
-        raise ReaderError(f"{url}: not JSON ({exc})") from None
+        raise ReaderError(f"{urllib.parse.urlsplit(url).netloc}: not JSON ({type(exc).__name__})") from None
 
 
 def metadata(pkg):
@@ -243,7 +257,8 @@ def metadata(pkg):
     body = _json(f"https://pypi.org/pypi/{quoted}/{urllib.parse.quote(pkg.version, safe='')}/json")
     urls = [u for u in (body or {}).get("urls") or [] if isinstance(u, dict) and (u.get("digests") or {}).get("sha256")]
     sdists = [u for u in urls if u.get("packagetype") == "sdist"]
-    wheels = sorted((u for u in urls if str(u.get("filename", "")).endswith(".whl")), key=_wheel_rank)
+    wheels = sorted((u for u in urls if str(u.get("filename", "")).endswith(".whl")),
+                    key=lambda u: (wheel_rank(str(u["filename"])) or (99,), str(u["filename"])))
     picked = [("wheel", u) for u in wheels[:1]] + [("sdist", u) for u in sdists[:1]]
     if not picked:
         return None
@@ -259,11 +274,39 @@ def metadata(pkg):
                       "first release": min((u for u in uploads if u), default="")}}
 
 
-def _wheel_rank(entry):
-    """The wheel an install on this machine takes first: a pure one, then this Python's for Linux on x86_64."""
-    name = str(entry.get("filename", ""))
-    python = f"-cp{sys.version_info.major}{sys.version_info.minor}-"
-    return (not name.endswith("-none-any.whl"), "x86_64" not in name or "linux" not in name, python not in name, name)
+MANYLINUX = {"manylinux1_x86_64": 5, "manylinux2010_x86_64": 12, "manylinux2014_x86_64": 17}   # the glibc 2.N each names
+
+
+def wheel_rank(filename, python=sys.version_info.minor, glibc=None):
+    """The place of a wheel in the order pip and uv prefer them on this machine, lower first, or None when it does not
+    install here: CPython 3.`python` on x86_64 Linux with glibc 2.`glibc`. The more specific wheel wins, so a pure one
+    is read only when no other installs (D-235). The order is that of the tags in `packaging.tags`."""
+    if glibc is None:
+        glibc = int(os.confstr("CS_GNU_LIBC_VERSION").rsplit(".", 1)[-1])
+    fields = filename.removesuffix(".whl").split("-")
+    if len(fields) not in (5, 6):
+        return None
+    build = re.match(r"\d{1,9}", fields[2]) if len(fields) == 6 else None
+    ranks = []
+    for tag, abi, system in itertools.product(*(field.split(".")[:64] for field in fields[-3:])):
+        many = re.fullmatch(r"manylinux_2_(\d{1,4})_x86_64", system)
+        needs = int(many[1]) if many else MANYLINUX.get(system)
+        place = -1 if system in ("any", "linux_x86_64") else glibc - needs if needs is not None and needs <= glibc else None
+        version = re.fullmatch(r"(cp|py)3(\d{0,3})", tag)
+        if place is None or not version:
+            continue
+        minor = int(version[2]) if version[2] else None
+        older = {python: 0, None: 1}.get(minor, python - minor + 1 if minor is not None and minor < python else None)
+        own, pure = version[1] == "cp" and minor == python, system == "any"
+        if own and not pure and abi in (f"cp3{python}", "abi3", "none"):
+            ranks.append(((f"cp3{python}", "abi3", "none").index(abi), 0, place))
+        elif version[1] == "cp" and abi == "abi3" and not pure and minor is not None and 2 <= minor < python:
+            ranks.append((3, python - minor, place))
+        elif version[1] == "py" and abi == "none" and older is not None:
+            ranks.append((6 if pure else 4, older, place))
+        elif own and abi == "none" and pure:
+            ranks.append((5, 0, place))
+    return (*min(ranks), -int(build[0]) if build else 0) if ranks else None
 
 
 def hash_ok(data, integrity=None, sha256=None):
@@ -280,6 +323,9 @@ def hash_ok(data, integrity=None, sha256=None):
 
 # --- unpacking (D-192) -----------------------------------------------------------------------------------------------
 
+DEPTH_MAX = 64
+
+
 def member_path(name):
     """(the member's normalised path, None) or (None, why it is refused)."""
     if not name or "\x00" in name or "\\" in name:
@@ -289,21 +335,23 @@ def member_path(name):
     parts = [p for p in name.split("/") if p not in ("", ".")]
     if ".." in parts:
         return None, "dot-dot"
+    if len(parts) > DEPTH_MAX:   # mkdir recurses once per missing parent
+        return None, "too deep"
     return (posixpath.join(*parts), None) if parts else (None, "empty")
 
 
-def _members(data, filename):
+def _members(data, filename, npm=False):
     """(name, kind, size, opener) per member in archive order; kind is "file", "dir" or the reason it is refused."""
     if filename.endswith((".whl", ".zip")):
         if data.count(b"PK\x01\x02") > 4 * MEMBERS_MAX:   # the directory alone would fill the memory
             raise ReaderError(f"{filename}: more than {4 * MEMBERS_MAX:,} members (D-233)")
         z = zipfile.ZipFile(io.BytesIO(data))
-        for info in z.infolist():
-            kind = (info.external_attr >> 16) & 0o170000   # 0: no type recorded (many writers), a plain file
+        for info in z.infolist():   # a member's mode may say link or pipe: pip and uv write its bytes to a file (D-235)
             if info.is_dir():
                 yield info.filename, "dir", 0, None
-            elif kind and kind != 0o100000:
-                yield info.filename, LINK, 0, None
+            elif info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                # zipfile unpacks a whole block of these at once, a gigabyte out of 64 KB (D-235)
+                yield info.filename, "compressed in a way that is not read here", 0, None
             else:
                 yield info.filename, "file", info.file_size, (lambda i=info: z.open(i))
         return
@@ -316,8 +364,26 @@ def _members(data, filename):
             yield info.name, "dir", 0, None
         elif info.isreg():
             yield info.name, "file", info.size, (lambda i=info: t.extractfile(i))
+        elif not npm and (info.issym() or info.islnk()) and (target := _linked(t, info)):
+            yield info.name, "file", target.size, (lambda i=target: t.extractfile(i))
         else:
-            yield info.name, LINK, 0, None
+            yield info.name, LINK, 0, None   # npm drops a link; a pipe or a device holds no code
+
+
+def _linked(t, info):
+    """The regular member an sdist's link leads to, or None: what runs under the link's name is that member's bytes
+    (`setup.py` may be a link to `notes.txt`), and pip unpacks the link (D-235)."""
+    for _ in range(8):
+        name = info.linkname if info.islnk() else posixpath.join(posixpath.dirname(info.name), info.linkname)
+        try:
+            info = t.getmember(posixpath.normpath(name))
+        except KeyError:
+            return None
+        if info.isreg():
+            return info
+        if not (info.issym() or info.islnk()):
+            return None
+    return None
 
 
 def _plain(data, filename):
@@ -337,29 +403,29 @@ UNREADABLE = (tarfile.TarError, zipfile.BadZipFile, zlib.error, lzma.LZMAError, 
               NotImplementedError)   # RuntimeError: an encrypted member; NotImplementedError: an unknown compression
 
 
-def unpack(data, filename, dest):
-    """Write the archive's regular files under `dest`, 0600 (D-192). Returns ([(path, bytes)], [(name, reason)]).
-    A tar's or an sdist ZIP's single top directory (npm's `package/`, `<name>-<version>/`) is dropped; a wheel keeps
-    its layout."""
+def unpack(data, filename, dest, npm=False):
+    """Write the archive's files under `dest`, 0600, as the installer lays them out (D-192). Returns ([(path, bytes)],
+    [(name, reason)]). npm drops the first component of every name and a member that has no other (D-235); an sdist's
+    single top directory (`<name>-<version>/`) is dropped; a wheel keeps its layout."""
     dest = pathlib.Path(dest)
     root = dest.resolve()
     try:
-        entries = list(_members(data, filename))
+        entries = list(_members(data, filename, npm))
     except ReaderError:
         raise
     except (*UNREADABLE, OSError) as exc:
         raise ReaderError(f"{filename}: unreadable archive ({exc})") from None
     paths = [(member_path(name)[0], kind) for name, kind, _, _ in entries]
     tops = {path.split("/", 1)[0] for path, _ in paths if path}
-    strip = (not filename.endswith(".whl") and len(tops) == 1
-             and all("/" in path for path, kind in paths if path and kind != "dir"))
+    strip = npm or (not filename.endswith(".whl") and len(tops) == 1
+                    and all("/" in path for path, kind in paths if path and kind != "dir"))
     written, refused, total = [], [], 0
     for name, kind, size, opener in entries:
         path, why = member_path(name)
         if path is not None and strip:
             path = path.split("/", 1)[1] if "/" in path else None
             if path is None:
-                continue   # the top directory itself
+                continue   # the top directory itself, or a file npm drops
         if kind == "dir":
             continue
         if why or kind != "file":
@@ -391,7 +457,7 @@ def unpack(data, filename, dest):
                         break
                     out.write(chunk)
                     copied += len(chunk)
-        except UNREADABLE as exc:
+        except (*UNREADABLE, OSError) as exc:   # OSError: a stream bz2 or gzip cannot read
             raise ReaderError(f"{filename}: unreadable archive ({exc})") from None
         total += copied
         written.append((path, copied))
@@ -409,10 +475,12 @@ def scratch():
 def fetch(pkg, work):
     """The package unpacked under `work`, or (None, why it is not read): gone, over 20 MB, unreadable, a hash that
     differs from the registry's, or a lockfile that pins another file than the registry holds (D-233)."""
+    if pkg.moved:
+        return None, "the lockfile fetches a file that is not this package's own on the registry"
     meta = metadata(pkg)
     if meta is None:
         return None, "version gone"
-    pinned = {digest for _, digest in pkg.files}
+    pinned = set(pkg.pins)
     if pinned - meta.get("known", pinned):
         return None, "the lockfile pins a file the registry does not hold for this version"
     if not all(_registry_url(archive["url"]) for archive in meta["archives"]):
@@ -441,7 +509,7 @@ def _fetch_into(tree, meta, pinned):
             return None, "the lockfile's hash is not the registry's file"
         part = archive["part"]
         try:
-            files, left = unpack(data, archive["filename"], tree / part)
+            files, left = unpack(data, archive["filename"], tree / part, npm="integrity" in archive)
         except ReaderError as exc:
             return None, f"cannot be unpacked: {exc}"
         size += len(data)
@@ -460,6 +528,16 @@ def _fetch_into(tree, meta, pinned):
 
 # --- the call -------------------------------------------------------------------------------------------------------
 
+NODE_TRIES = ("", ".js", ".json", ".node", ".cjs", ".mjs", "/package.json", "/index.js", "/index.json", "/index.node")
+
+
+def _node_files(entry, sizes):
+    """Every file of the package that node may load for `entry`: `lib/x` is lib/x.js, or lib/x/index.js (D-235)."""
+    path = posixpath.normpath(str(entry)).removeprefix("./")
+    return [path + end for end in NODE_TRIES if path + end in sizes] if path != "." else \
+        [name for name in ("index.js", "index.json", "index.node") if name in sizes]
+
+
 def run_order(registry, tree, written, parts=()):
     """[(stage, path, bytes)]: install time first, then what loads on import, the commands, other code, then data.
     `parts` are the top directories of a version's wheel and sdist when both are there."""
@@ -476,18 +554,27 @@ def run_order(registry, tree, written, parts=()):
         stage["package.json"] = "install"
         if "binding.gyp" in sizes:   # with it npm runs `node-gyp rebuild` though no script says so
             stage["binding.gyp"] = "install"
-        for path in sizes:
-            if path in hooks:
-                stage.setdefault(path, "install")
+        words = re.findall(r"[^\s\"'`;&|()<>=]+", hooks)
+        for path in [p for p in sizes if p in hooks] + [p for word in words for p in _node_files(word, sizes)]:
+            stage.setdefault(path, "install")
         entries = [pkg.get("main") or "index.js"]
+        if not _node_files(entries[0], sizes):
+            entries.append("index.js")   # node's own fallback
         exports = pkg.get("exports")
         if exports:
             entries += [v for v in json.dumps(exports).split('"') if v.startswith("./")]
         for entry in entries:
-            stage.setdefault(posixpath.normpath(str(entry)).removeprefix("./"), "import")
+            for path in _node_files(entry, sizes):
+                stage.setdefault(path, "import")
+                if path.endswith("/package.json"):   # a directory with a package.json of its own names its `main`
+                    with contextlib.suppress(ValueError, RecursionError, AttributeError):
+                        inner = json.loads((tree / path).read_text(errors="replace")).get("main")
+                        for found in _node_files(posixpath.join(posixpath.dirname(path), str(inner)), sizes) if inner else ():
+                            stage.setdefault(found, "import")
         bins = pkg.get("bin")
         for entry in bins.values() if isinstance(bins, dict) else [bins] if bins else []:
-            stage.setdefault(posixpath.normpath(str(entry)).removeprefix("./"), "command")
+            for path in _node_files(entry, sizes):
+                stage.setdefault(path, "command")
     for path in sizes:
         base = posixpath.basename(path)
         inner = path.split("/", 1)[1] if parts else path
@@ -523,6 +610,8 @@ def prompt(pkg, fetched):
                      "differs, is worth a look.")
     lines += [f"{len(ordered)} file(s) under /work/tree; {len(fetched.refused)} archive member(s) refused "
               "(links, devices, paths outside the package, over the cap).",
+              f"Read each file of the stages {', '.join(RUNS_FIRST[:-1])} and {RUNS_FIRST[-1]}, the install ones whole: "
+              "an answer given without that does not count.",
               "Files in the order they run (stage, path, bytes):", review.fenced("\n".join(map(shown, files)))]
     return "\n".join(lines)
 
@@ -554,11 +643,22 @@ def _events(raw_path):
     return events if isinstance(events, list) else []
 
 
+def _was_read(outcome, path, stage, tree):
+    """Whether the call's log shows the file read: whole for what runs at install time, some of it for the rest, since
+    a bundle of a megabyte is searched and not paged through. An empty file needs no read (D-235)."""
+    if not (tree / path).stat().st_size:
+        return True
+    if stage == "install":
+        return review.read_whole(outcome, path, tree)
+    return any(numbers and review._relative(name) == path for name, numbers in outcome.lines_read.items())
+
+
 def judge(outcome, events, tree, first=(), partial=0):
     """The gate's view of one call: flagged on a quoted MALICIOUS or SUSPICIOUS answer, or on a stop (D-193). An answer
-    without a flag is OK only when the package was read (D-233): the model did not say INCONCLUSIVE, left none of
-    `first`, the files that run first, unread, and no member that may hold code was kept out of the tree (`partial`).
-    Only an OK or flagged reading is never repeated."""
+    without a flag is OK only when the package was read (D-233): the model did not say INCONCLUSIVE, every file of
+    `first`, [(stage, path)] of what runs first, was read by the call's own log and is not in the answer's `unread`,
+    and no member that may hold code was kept out of the tree (`partial`). Only an OK or flagged reading is never
+    repeated."""
     answer = outcome.answer if outcome.status == invoke.OK and isinstance(outcome.answer, dict) else {}
     findings = [f for f in answer.get("findings") or [] if isinstance(f, dict) and quoted(f, tree)]
     verdict = answer.get("verdict") if answer else outcome.status
@@ -574,7 +674,8 @@ def judge(outcome, events, tree, first=(), partial=0):
     flagged = stop or (verdict in FLAGGING and bool(findings))
     reasons = []
     if answer and not flagged:
-        unread = review.unexamined_in_copy(answer.get("unread") or [], tree) & set(first)
+        said = review.unexamined_in_copy(answer.get("unread") or [], tree)
+        unread = [path for stage, path in first if path in said or not _was_read(outcome, path, stage, tree)]
         reasons = [why for why, holds in (
             ("the model could not read what runs", verdict == "INCONCLUSIVE"),
             (f"{verdict} without evidence found in the files", verdict in FLAGGING),
@@ -590,7 +691,7 @@ def read_one(pkg, fetched, model, raw_path, claude="claude", timeout=TIMEOUT, wr
     outcome = review.confined(invoke.run(
         prompt(pkg, fetched), model, SYSTEM, SCHEMA, timeout, claude=claude, tools=review.TOOLS,
         wrap=lambda command: wrap(fetched.tree, command), raw_path=raw_path))
-    first = [path for stage, path, _ in run_order(pkg.registry, fetched.tree, fetched.written, fetched.parts)
+    first = [(stage, path) for stage, path, _ in run_order(pkg.registry, fetched.tree, fetched.written, fetched.parts)
              if stage in RUNS_FIRST]
     return judge(outcome, _events(raw_path), fetched.tree, first, len(fetched.partial))
 
@@ -617,8 +718,9 @@ NOT_READ = "NOT READ"
 
 
 def read_before(st, name):
-    """{(registry, name, version)} the project's reader log holds an OK or a flagged reading of: not read again."""
-    return {(r["registry"], r["package"], r["version"]) for r in st.reviews(name, log=LOG)
+    """{(registry, name, version, hashes)} the project's reader log holds an OK or a flagged reading of: not read again
+    while the lockfile pins the same files (D-235)."""
+    return {(r["registry"], r["package"], r["version"], tuple(r.get("pins") or ())) for r in st.reviews(name, log=LOG)
             if r.get("status") == invoke.OK or r.get("flagged")}
 
 
@@ -627,7 +729,7 @@ def plan(st, prof, base, head):
     base_sha, head_sha = review.resolve_range(prof.repo, base, head)
     found, notes = added(prof.repo, base_sha, head_sha)
     done = read_before(st, prof.name)
-    todo = [p for p in found if (p.registry, p.name, p.version) not in done]
+    todo = [p for p in found if p.moved or (p.registry, p.name, p.version, tuple(p.pins)) not in done]
     return todo, len(found) - len(todo), notes
 
 
@@ -647,7 +749,7 @@ def run(st, prof, base, head, model, timeout=TIMEOUT, claude="claude", wrap=revi
             started = time.monotonic()
             row = {"run": run_id, "base": base_sha, "head": head_sha, "model": model, "fuguhiki": __version__,
                    "part": i, "parts": len(todo), "registry": pkg.registry, "package": pkg.name,
-                   "version": pkg.version, "lockfile": pkg.lockfile, "flagged": False, "finding_id": None}
+                   "version": pkg.version, "lockfile": pkg.lockfile, "pins": pkg.pins, "flagged": False, "finding_id": None}
             fetched, why = fetch(pkg, work)
             if fetched is None:
                 row.update(status=NOT_READ, verdict=None, why=why)

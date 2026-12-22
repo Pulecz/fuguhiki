@@ -358,6 +358,77 @@ class Pass(unittest.TestCase):
         self.stage("README", "other\n")
         self.assertEqual(self.blocking(self.run_fast()[0]), [])
 
+    def test_a_file_of_a_project_or_version_that_only_starts_alike(self):   # D-235
+        for file, name, version, own in (
+                ("requests-2.32.3.tar.gz", "requests", "2.32.3", True),
+                ("requests_2_32_3-1.0.tar.gz", "requests", "2.32.3", False),
+                ("requests-2.32.3.5.tar.gz", "requests", "2.32.3", False),
+                ("python-dateutil-2.9.0.post0.tar.gz", "python-dateutil", "2.9.0.post0", True),
+                ("zope.interface-5.0.zip", "zope-interface", "5.0.0", True),
+                ("Foo_Bar-1.0_beta2-py3-none-any.whl", "foo-bar", "1.0b2", True),
+                ("foo-1.0-1-cp314-cp314-linux_x86_64.whl", "foo", "1.0", True),
+                ("foo-1.0.1-py3-none-any.whl", "foo", "1.0", False),
+                ("foo-2020.01.02.tar.gz", "foo", "2020.1.2", True),
+                ("foo-1.0.exe", "foo", "1.0", False)):
+            with self.subTest(file=file):
+                self.assertEqual(fast._is_pypi_file(file, name, version), own)
+
+    def test_a_file_from_any_web_address_blocks(self):   # D-235
+        for url in ("https://evil.example/x.tgz", "https://registry.npmjs.org:443/left-pad/-/left-pad-1.3.0.tgz",
+                    "HTTP://evil.example/x.tgz"):
+            with self.subTest(url=url):
+                lock = json.loads(self.npm_lock(("left-pad", "1.3.0")))
+                lock["packages"]["node_modules/left-pad"]["resolved"] = url
+                self.stage("package-lock.json", json.dumps(lock))
+                self.assertEqual(self.blocking(self.run_fast()[0]), ["npm:left-pad"])
+        self.stage("package-lock.json", self.npm_lock(("left-pad", "1.3.0")))
+        self.stage("uv.lock", 'version = 1\n\n[[package]]\nname = "kit"\nversion = "1.0"\n'
+                              'source = { url = "https://evil.example/kit-1.0-py3-none-any.whl" }\n')
+        result = self.run_fast()[0]
+        self.assertEqual(self.blocking(result), ["pypi:kit"])
+        self.assertIn("not vetted: uv.lock kit (not from pypi)", result.notes)
+
+    def test_a_package_that_leaves_its_registry_blocks_a_new_one_from_git_is_a_note(self):   # D-235
+        base = subprocess.run(["git", "-C", str(self.repo), "show", "HEAD:Cargo.lock"], check=True, capture_output=True,
+                              text=True, env=gitrange.git_env()).stdout
+        self.assertEqual(base, cargo_lock(("serde", "1.0.0")))
+        self.stage("Cargo.lock", base + '\n[[package]]\nname = "mine"\nversion = "1.0.0"\nsource = "git+https://h/mine#abc"\n')
+        result = self.run_fast()[0]
+        self.assertEqual(self.blocking(result), [])
+        self.assertIn("not vetted: Cargo.lock mine (not from crates.io)", result.notes)
+        self.stage("Cargo.lock", base.replace(CRATES, "git+https://evil.example/serde#abc"))
+        self.assertEqual(self.blocking(self.run_fast()[0]), ["crates.io:serde"])
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "taken as it is")
+        self.stage("README", "other\n")
+        self.assertEqual(self.blocking(self.run_fast()[0]), [])
+
+    def test_both_trees_of_a_package_lock_are_read(self):   # D-235
+        old = {"no-such-npm": {"version": "1.0.0"}}
+        for packages in ({"": {}}, {}):
+            with self.subTest(packages=packages):
+                self.stage("package-lock.json", json.dumps({"lockfileVersion": 2, "packages": packages, "dependencies": old}))
+                self.assertEqual(self.blocking(self.run_fast()[0]), ["npm:no-such-npm"])
+        self.stage("package-lock.json", json.dumps({"packages": ["x"], "dependencies": old}))
+        with self.assertRaisesRegex(fast.FastError, "`packages` is not a table"):
+            self.run_fast()
+
+    def test_a_source_in_the_version_of_an_old_lockfile(self):   # D-235
+        self.stage("package-lock.json", json.dumps({"lockfileVersion": 1, "dependencies": {
+            "mine": {"version": "git+ssh://git@example.net/mine.git#abc"}, "ws": {"version": "file:packages/ws"},
+            "evil": {"version": "https://evil.example/x.tgz"}}}))
+        result, fake = self.run_fast()
+        self.assertEqual((self.blocking(result), fake.calls), (["npm:evil"], []))
+        self.assertIn("not vetted: package-lock.json mine (not from npm)", result.notes)
+        self.assertNotIn(" ws ", " ".join(result.notes))
+
+    def test_a_lockfile_that_is_a_link_blocks(self):   # D-235
+        self.stage("deps.txt", self.npm_lock(("no-such-npm", "1.0.0")))
+        (self.repo / "web").mkdir()
+        for name in ("package-lock.json", "web/pyproject.toml", "notes.txt"):
+            (self.repo / name).symlink_to("deps.txt")
+            git(self.repo, "add", name)
+        self.assertEqual(self.blocking(self.run_fast()[0]), ["npm:package-lock.json", "pypi:web/pyproject.toml"])
+
     def test_an_npm_alias_is_vetted_under_its_own_name(self):
         self.stage("package-lock.json", json.dumps({"lockfileVersion": 1, "dependencies": {
             "left-pad": {"version": "npm:no-such-npm@1.0.0"}}}))

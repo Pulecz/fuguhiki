@@ -130,7 +130,6 @@ class AurView(unittest.TestCase):
         with self.assertRaises(aurview.AurViewError):
             aurview.view_db({})
 
-\
     def test_a_linked_pkgbuild_is_a_critical_finding(self):
         """D-234: makepkg follows the link; the scanner was given the target's name as the whole file."""
         repo = self.sync / "seen"
@@ -152,6 +151,21 @@ class AurView(unittest.TestCase):
             rec = self.records()["fresh"]
         self.assertEqual(rec["added"][0]["id"], "FUGUHIKI-UNSEEN")
         self.assertIn("over the size limit", rec["added"][0]["title"])
+
+    def test_an_install_script_of_any_name_is_reported(self):
+        """`install=hooks` needs no suffix, and a PKGBUILD can source any file of the repo (D-234)."""
+        repo = self.sync / "fresh"
+        (repo / "real.txt").write_text("post_install() { :; }\n")
+        (repo / "hooks").symlink_to("real.txt")
+        (repo / "big").write_text("#" * 100)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "v3")
+        with mock.patch.object(pkgtree, "BLOB_MAX", 99):
+            rec = self.records()["fresh"]
+        self.assertEqual([(f["id"], f["severity"], f["title"].split(":")[0]) for f in rec["added"]
+                          if f["id"] == "FUGUHIKI-UNSEEN"],
+                         [("FUGUHIKI-UNSEEN", "high", "big"), ("FUGUHIKI-UNSEEN", "high", "hooks")])
+        self.assertIn("FUGUHIKI-UNSEEN", "\n".join(aurview.summary([rec])))
 
 
 if __name__ == "__main__":

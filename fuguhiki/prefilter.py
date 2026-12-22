@@ -110,20 +110,21 @@ def flags(pack, unit):
         elif tier == BLOCKING and found[seen[key]].tier != BLOCKING:
             found[seen[key]] = flag
 
-    # Python, and what else reads these files, ends a line at a bare \r and at a few more characters than git does.
-    adds = [(path, line) for path, text in added_lines(unit) for line in text.splitlines() or [text]]
+    # Python, and what else reads these files, ends a line at a bare \r and at a few more characters than git does; a
+    # shell does not, and Python takes a form feed for a space. So each rule sees git's whole line, then its pieces.
+    adds = [(path, list(dict.fromkeys([text, *text.splitlines()]))) for path, text in added_lines(unit)]
     for cat, spec in cats.items():
         compiled = _compile(spec)
         paths, names = spec.get("paths"), spec.get("names")
-        for path, text in adds:
+        for path, forms in adds:
             if paths and not (path and any(p in path for p in paths)):
                 continue
             if names and not _named(names, path):
                 continue
             for tier, rule in compiled:
-                span = rule.search(text)
-                if span:
-                    add(cat, spec["severity"], path, _around(text, span), rule.pattern, tier)
+                hit = next(((text, span) for text in forms if (span := rule.search(text))), None)
+                if hit:
+                    add(cat, spec["severity"], path, _around(*hit), rule.pattern, tier)
                     break
     names = changed_files(unit)
     # Blocking filename rules (the pr pack, D-137): a stranger's change to CI, to what the owner's LLM sessions read or

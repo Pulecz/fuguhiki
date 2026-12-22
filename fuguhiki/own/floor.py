@@ -249,13 +249,14 @@ def _files(tree, test):
     return out
 
 
-def silenced(tree, files, directive):
-    """How many lines of `files` match `directive`, the comment that tells a tool to be quiet about code beside it. A
-    tool with no switch against it still obeys the comment, so its check says how often (D-230)."""
+def silenced(tree, files, directive, then=re.compile("")):
+    """How many lines of `files` match `directive`, the comment that tells a tool to be quiet about code beside it, with
+    `then` somewhere after it. A tool with no switch against it still obeys the comment, so its check says how often
+    (D-230). Two patterns, because one with a gap between them is quadratic in the length of a line."""
     count = 0
     for rel in files:
         with contextlib.suppress(OSError), open(tree / rel, encoding="utf-8", errors="replace") as handle:
-            count += sum(1 for line in handle if directive.search(line))
+            count += sum(1 for line in handle if (at := directive.search(line)) and then.search(line, at.end()))
     return count
 
 
@@ -614,7 +615,7 @@ def _is_shell(tree, rel):
         return False
 
 
-SHELLCHECK_QUIET = re.compile(r"#\s*shellcheck\s+(?:\S+\s+)*disable=")
+SHELLCHECK_QUIET = re.compile(r"#\s*shellcheck(?=\s)"), re.compile(r"\sdisable=")
 DENO_QUIET = re.compile(r"(?://|/\*)\s*deno-lint-ignore")
 
 
@@ -633,7 +634,7 @@ def run_shellcheck(tree, scratch, env):
         return check
     check.raw = len(comments)
     check.findings = parse_shellcheck(comments, tree)
-    check.silenced = silenced(tree, files, SHELLCHECK_QUIET)
+    check.silenced = silenced(tree, files, *SHELLCHECK_QUIET)
     return check
 
 

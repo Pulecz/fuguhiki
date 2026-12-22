@@ -541,5 +541,12 @@ class Hostile(Base):
         self.assertEqual([f["status"] for f in self.st.findings("toy")], ["open"])
 
 
+class Digits(unittest.TestCase):
+    def test_a_number_without_end_in_the_log(self):   # D-235
+        got = fuzz.stats("stat::number_of_executed_units: " + "9" * 5000 + "\nstat::average_exec_per_sec:     12\n")
+        self.assertEqual(got["per_second"], 12)
+        self.assertLess(got["inputs"], 10 ** 18)
+
+
 if __name__ == "__main__":
     unittest.main()
