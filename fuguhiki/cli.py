@@ -6,9 +6,11 @@ each unit chunk by chunk (resumable, cached), and the report merges and writes t
 only and writes solely under `--out`, outside that repo (D-026).
 """
 import argparse
+import codecs
 import collections
 import datetime
 import json
+import locale
 import pathlib
 import sys
 import time
@@ -88,6 +90,10 @@ def pr_plan(remote, ref, target, state, max_calls=pr.MAX_CALLS):
 
 
 def main(argv=None):
+    encoding = locale.getpreferredencoding(False)
+    if codecs.lookup(encoding).name != "utf-8":   # code under review, reports and logs hold any character (D-247)
+        say(f"fuguhiki: the locale's encoding is {encoding}, not UTF-8: set PYTHONUTF8=1 or a UTF-8 LANG", file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(prog="fuguhiki")
     sub = parser.add_subparsers(dest="command", required=True)
     au = sub.add_parser("audit", help="review a commit range and write a draft report")
@@ -610,7 +616,8 @@ def _reading(row):
         return f"{said}; all {row['files']} file(s) read"
     more = [f"{row[key]} {words}" for key, words in (
         ("part_read", "in part"), ("binary", "not text, so that nobody checked them"), ("missing", "left out of the copy"),
-        ("others", "in other archives of the version")) if row[key]]
+        ("others", "in other archives of the version"), ("first_unread", "not read whole with a name that often runs first"))
+            if row[key]]
     return ", ".join([f"{said}; {row['whole']} of {row['files']} file(s) read whole", *more])
 
 

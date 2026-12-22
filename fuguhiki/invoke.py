@@ -328,7 +328,7 @@ def parse(stdout, model, schema=None):
 def _write_raw(path, text):
     """The raw output, 0600, before anything parses it (principle 5: the record is what came back)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text or "")
 
 

@@ -178,7 +178,8 @@ class Fetched:
 @dataclasses.dataclass
 class Reading:
     """One call's judged answer. `flagged` is what the gate sees; `note` keeps a stop's fallback answer, never
-    scored (D-193). `whole` and `part` count the text files the model was shown or opened, by the call's own log (D-245)."""
+    scored (D-193). `whole` and `part` count the text files the model was shown or opened, by the call's own log (D-245);
+    `first` names the files not read whole that START knows."""
 
     status: str
     verdict: str
@@ -190,6 +191,7 @@ class Reading:
     reasons: list = dataclasses.field(default_factory=list)   # why an answer is no reading of the package (D-233)
     whole: int = 0
     part: int = 0
+    first: list = dataclasses.field(default_factory=list)
 
 
 # --- what a range adds -----------------------------------------------------------------------------------------------
@@ -837,14 +839,18 @@ def prompt(pkg, fetched):
 
 
 def quoted(finding, tree):
-    """True when one evidence line of at least QUOTE_MIN characters appears in the named file of the package."""
+    """True when the evidence is in the named file of the package: one line of it with at least QUOTE_MIN characters, or all of
+    it when only the white space differs. The publisher chose how the code is laid out, so lines of a few characters or a NUL
+    in each must not keep a finding out (D-247). Both sides are compared as the prompt shows them."""
     path, why = member_path(str(finding.get("file") or "").removeprefix("/work/tree/").lstrip("/"))
     target = tree / path if path and not why else None
     if target is None or not target.is_file() or target.is_symlink():
         return False
-    text = target.read_text(errors="replace")
-    lines = [ln.strip() for ln in str(finding.get("evidence") or "").splitlines() if len(ln.strip()) >= QUOTE_MIN]
-    return any(ln in text for ln in lines)
+    text, evidence = as_text(target), str(finding.get("evidence") or "").replace("\0", "\ufffd")
+    if any(len(line.strip()) >= QUOTE_MIN and line.strip() in text for line in re.split("[\r\n]", evidence)):
+        return True
+    evidence = " ".join(evidence.split())
+    return len(evidence) >= QUOTE_MIN and evidence in " ".join(text.split())
 
 
 def stopped(events):
@@ -857,27 +863,34 @@ def stopped(events):
 
 def _events(raw_path):
     try:
-        events = json.loads(pathlib.Path(raw_path).read_text())
+        events = json.loads(pathlib.Path(raw_path).read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return []
     return events if isinstance(events, list) else []
 
 
+Count = collections.namedtuple("Count", "whole part seen first")
+
+
 def counted(outcome, fetched, unread=()):
-    """(text files read whole, text files read in part): all of them when the prompt held them, else what the call's log
-    shows of the Read tool, less what the answer itself calls `unread`. An empty file needs no read (D-235)."""
+    """The text files read whole and in part: all of them when the prompt held them, else what the call's log shows of the
+    Read tool, less what the answer itself calls `unread`. An empty file needs no read (D-235), so `seen` counts those of
+    them that hold something. `first`: the paths not read whole whose names START knows, text or not (D-247)."""
     said = review.unexamined_in_copy(unread, fetched.tree) | {review._relative(str(item).strip()) for item in unread}
     files = [(path, size) for path, size in fetched.texts if path not in said]
-    if fetched.given:
-        return len(files), 0
-    opened = {review._relative(name) for name, lines in outcome.lines_read.items() if lines}
-    whole = sum(1 for path, size in files if not size or path in opened and review.read_whole(outcome, path, fetched.tree))
-    return whole, sum(1 for path, size in files if not size or path in opened) - whole
+    opened = {path for path, _ in files} if fetched.given else {
+        review._relative(name) for name, lines in outcome.lines_read.items() if lines}
+    whole = {path for path, size in files if not size or path in opened and (
+        fetched.given or review.read_whole(outcome, path, fetched.tree))}
+    seen = {path for path, size in files if size and path in opened}
+    return Count(len(whole), len(seen - whole), len(seen),
+                 [path for path, _ in fetched.written if START.search(path) and path not in whole])
 
 
 def judge(outcome, events, fetched):
     """The gate's view of one call: flagged on a quoted MALICIOUS or SUSPICIOUS answer, or on a stop (D-193). An answer
-    without a flag is OK when the model gave a verdict it can stand by and opened a file at all. OK says nothing more: how
+    without a flag is OK when the model gave a verdict it can stand by and read a text file that holds something (D-247), if
+    the package has any file that does. OK says nothing more: how
     much of the package was read is counted beside it and printed with it (D-245). Only an OK or flagged reading is never
     repeated."""
     tree = fetched.tree
@@ -894,15 +907,15 @@ def judge(outcome, events, fetched):
                 "quoted": sum(1 for f in fallback.get("findings") or [] if isinstance(f, dict) and quoted(f, tree)),
                 "billed": outcome.billed_models}
     flagged = stop or (verdict in FLAGGING and bool(findings))
-    whole, part = counted(outcome, fetched, answer.get("unread") or []) if answer else (0, 0)
+    count = counted(outcome, fetched, answer.get("unread") or []) if answer else Count(0, 0, 0, [])
     reasons = []
     if answer and not flagged:
         reasons = [why for why, holds in (
             ("the model could not read what runs", verdict == "INCONCLUSIVE"),
             (f"{verdict} without evidence found in the files", verdict in FLAGGING),
-            ("the model read none of its files", fetched.texts and not whole + part)) if holds]
+            ("the model read none of its files", not count.seen and any(size for _, size in fetched.written))) if holds]
     status = invoke.INCONCLUSIVE if reasons else outcome.status
-    return Reading(status, str(verdict), stop, flagged, findings, note, outcome, reasons, whole, part)
+    return Reading(status, str(verdict), stop, flagged, findings, note, outcome, reasons, count.whole, count.part, count.first)
 
 
 def read_one(pkg, fetched, model, raw_path, claude="claude", timeout=TIMEOUT, wrap=review._sandboxed):
@@ -993,7 +1006,8 @@ def run(st, prof, base, head, model, timeout=TIMEOUT, claude="claude", wrap=revi
                     row["finding_id"] = st.record(prof.name, to_finding(pkg, reading, model),
                                                   reopen=not prof.fork)["id"]
                 outcome = reading.outcome
-                row.update(counts, whole=reading.whole, part_read=reading.part, complete=(
+                row.update(counts, whole=reading.whole, part_read=reading.part, first_unread=len(reading.first),
+                           first_names=reading.first[:50], complete=(
                     reading.whole == counts["files"] and not counts["missing"] and not counts["others"]))
                 row.update(status=reading.status, verdict=reading.verdict, stop=reading.stop, flagged=reading.flagged,
                            reasons=outcome.reasons + reading.reasons,

@@ -1,6 +1,8 @@
 """End-to-end test for the CLI (T-014): build a synthetic git repo, point `fuguhiki audit` at a stub `claude`, and
 check it writes a draft report whose telemetry commit is FLAGGED by the deterministic prefilter. No real model call;
 no network. (DESIGN 8, D-055.)"""
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -101,6 +103,18 @@ class EndToEnd(unittest.TestCase):
                            "--model", "claude-haiku-5-5", "--out", str(self.out), "--claude", self.claude])
         self.assertEqual(rc, 2)
         self.assertFalse((self.out / "results.jsonl").exists())
+
+
+class Encoding(unittest.TestCase):
+    def test_only_utf_8(self):   # D-247
+        for name, code in (("ISO-8859-2", 2), ("ANSI_X3.4-1968", 2), ("utf8", None), ("UTF-8", None)):
+            with self.subTest(name=name), mock.patch.object(cli.locale, "getpreferredencoding", return_value=name), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                if code:
+                    self.assertEqual(cli.main(["own", "no-such-command"]), code)
+                    self.assertIn(f"the locale's encoding is {name}, not UTF-8", err.getvalue())
+                else:
+                    self.assertRaises(SystemExit, cli.main, ["own", "no-such-command"])   # argparse got its turn
 
 
 if __name__ == "__main__":

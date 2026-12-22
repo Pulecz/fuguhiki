@@ -409,6 +409,21 @@ class Run(unittest.TestCase):
         self.assertEqual(out.reasons, ["output is not JSON"])
         self.assertEqual(self.record.read_bytes(), "\u017e\r\n\u202e\U0001f600 ?".encode())
 
+    @unittest.skipUnless(shutil.which("localedef") and pathlib.Path("/usr/share/i18n/charmaps/ISO-8859-1.gz").exists(), "no locale to build")
+    def test_another_encoding_loses_no_answer(self):   # D-247: the raw output was written in the locale's own encoding
+        subprocess.run(["localedef", "-i", "en_US", "-f", "ISO-8859-1", self.tmp + "/en_US.ISO-8859-1"], check=True, capture_output=True)
+        code = ("import locale, sys; from fuguhiki import cli, invoke; from fuguhiki.own import reader; "
+                "invoke._write_raw(sys.argv[1], '[\"\\u017e\"]'); "
+                "print(locale.getpreferredencoding(False), ascii(reader._events(sys.argv[1])), cli.main(['own', 'status', '--store', sys.argv[2]]))")
+        env = {"PATH": os.environ["PATH"], "HOME": self.tmp, "LOCPATH": self.tmp, "LC_ALL": "en_US.ISO-8859-1", "PYTHONDONTWRITEBYTECODE": "1"}
+        for more, words, says in (({}, "ISO-8859-1 ['\\u017e'] 2", "set PYTHONUTF8=1"), ({"PYTHONUTF8": "1"}, "utf-8 ['\\u017e'] 0", "")):
+            with self.subTest(more=more):
+                done = subprocess.run([sys.executable, "-c", code, str(self.record), self.tmp + "/store"], cwd=pathlib.Path(__file__).parents[1],
+                                      env=env | more, capture_output=True, text=True)
+                self.assertEqual(done.stdout.splitlines()[-1:], [words], done.stderr)
+                self.assertIn(says, done.stderr)
+                self.assertEqual(self.record.read_bytes(), "[\"\u017e\"]".encode())
+
     def test_timeout_is_error_and_kills_group(self):
         sleeper = self._stub("sleeper", "#!/usr/bin/env python\n"
                              f"import os, time\nopen({str(self.record)!r}, 'w').write(str(os.getpid()))\n"

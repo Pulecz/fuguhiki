@@ -815,7 +815,7 @@ def follow_up_calls(st, prof, run_id, model, tree):
             if row["status"] != invoke.OK:
                 why_not.append(f"call {part} is {row['status']}: {'; '.join(row.get('reasons') or []) or 'no reason'}")
             continue
-        outcome = invoke.parse((st.review_dir(prof.name) / row["raw"]).read_text(), model)
+        outcome = invoke.parse((st.review_dir(prof.name) / row["raw"]).read_text(encoding="utf-8"), model)
         call = calls[part - 1]
         given = row.get("skipped") or row.get("over") or call["over"]   # a row before T-122 owed its own copy
         read = {_relative(path) for name, path in outcome.tool_calls if name == "Read" and path}

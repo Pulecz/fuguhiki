@@ -54,6 +54,10 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
   - The model gets the whole text of a package of up to 200 KB. Of a larger one it gets the list of files and reads itself.
   - A second run counts what the first one left unread or flagged, so it never looks better than the first.
   - A package whose `package.json` does not parse is read like any other.
+  - An answer for which the model read no text at all is not a reading, and an empty file is no text (T-160, D-247, journal
+    0197). The line counts the unread files with names that often run first, such as `package.json` and `setup.py`.
+- `fuguhiki` stops with exit code 2 when the locale's encoding is not UTF-8; `PYTHONUTF8=1` is the way out (D-247). Before, an
+  answer with a foreign character could end the run.
 - A file counts as read only when each of its lines came back as the file has it; a long line that the Read tool cuts
   short no longer passes. This holds for `own review` too (D-245).
 - Text under review cannot attach a file any more (T-159, D-246, journal 0196). The `claude` command line puts a file into

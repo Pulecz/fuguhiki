@@ -35,7 +35,8 @@ it. An empty report never means "safe". Cite a result no more strongly than that
 `own review --packages` reads each npm or PyPI package that a commit range adds to a lockfile. It is read as data in the
 sandbox; nothing of it is installed or run.
 - **What it says:** how many of the package's files were read whole, in part and not at all. It never says that a package
-  is safe. It exits 0 only when every file was read and nothing was found, 3 when something was left unread, 1 for a flag.
+  is safe. It exits 0 only when every file was read and nothing was found, 3 when something was left unread, 1 for a flag
+  or a package that was not read at all.
 - **How much is read:** the model gets the whole text of a package of up to 200 KB. A larger one it reads with read-only
   tools and seldom to the end. Nobody looks into compiled files; they are counted.
 - **Measured** on 2026-12-22 with Claude Fable 5.2, one call a package: 10 of 10 malicious packages from Datadog's dataset
@@ -64,8 +65,8 @@ reports on the 6 commits without a plant, grouped by file and kind; each was rea
 - Sonnet 5.5 and Opus 5.5 were measured before two of the plants were replaced by more serious ones.
 - The set was made and the reports were read by Claude models too.
 - Claude Opus 5.6 reviewed the whole of fuguhiki before its first release and reported about 80 weaknesses, some
-  of them twice. The reviews of the fixes reported 73 more. Each was fixed with a test, or declined with the
-  reason written in `DESIGN.md` (D-229 to D-246). Until then fuguhiki had only reviewed other projects.
+  of them twice. The reviews of the fixes reported 77 more. Each was fixed with a test, or declined with the
+  reason written in `DESIGN.md` (D-229 to D-247). Until then fuguhiki had only reviewed other projects.
 - Not measured: every other model, Claude Sonnet 5.6 and Claude Haiku 5.5 among them. `--model` accepts them; nothing
   here says how well they review.
 

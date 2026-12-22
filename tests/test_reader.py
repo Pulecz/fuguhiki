@@ -396,12 +396,44 @@ class Judge(Base):
                                   ({"long": "1\n2\n3 [cut]"}, (1, 1)), ({"long": long, "gone": "x", "hook.js": HOOK}, (4, 0))):
                 with self.subTest(files=files):
                     reading = self.read(events(answer("BENIGN")), files)
-                    self.assertEqual((reading.status, reading.whole, reading.part), (invoke.OK, *counts))
+                    self.assertEqual((reading.whole, reading.part), counts)
+                    self.assertEqual(reading.status, invoke.INCONCLUSIVE if counts == (1, 0) else invoke.OK)   # the empty file alone: D-247
+            self.assertCountEqual(self.read(events(answer("BENIGN")), {"x.pth": "import x\n"}).first, ["package.json", "lib/index.js", "a/package.json"])
             reading = self.read(events(answer("BENIGN", unread=["/work/tree/long", "gone"])), {"long": long, "gone": "x", "hook.js": HOOK})
             self.assertEqual((reading.whole, reading.part), (2, 0))   # the answer itself says that it did not read them
             (fetched.tree / "empty").write_text("x")
-            reading = self.read(events(answer("BENIGN")), {})
-        self.assertEqual((reading.status, reading.reasons), (invoke.OK, []))   # `written` says it is empty
+            reading = self.read(events(answer("BENIGN")), {"long": long})
+        self.assertEqual((reading.status, reading.whole), (invoke.OK, 2))   # `written` says it is empty
+
+    def test_a_verdict_without_a_text_file_read_is_no_reading(self):   # D-247
+        none = "the model read none of its files"
+        tree = self.fetched.tree
+        (tree / "empty").write_text("")
+        (tree / "setup.py").write_bytes(b"\0" * 9)
+        package = dataclasses.replace(self.fetched, refused=[], written=[("empty", 0), ("setup.py", 9)])
+        for written, reasons in (([("empty", 0), ("setup.py", 9)], [none]), ([("setup.py", 9)], [none]), ([("empty", 0)], []), ([], [])):
+            with self.subTest(written=written):
+                self.fetched = dataclasses.replace(package, written=written)
+                self.assertTrue(self.fetched.given)
+                reading = self.read(events(answer("BENIGN")))
+                self.assertEqual(reading.reasons, reasons)
+                self.assertEqual(reading.first, [path for path, _ in written if path == "setup.py"])   # it is not text, and named
+        self.fetched = dataclasses.replace(package, written=[("package.json", 2)])
+        self.assertEqual(self.read(events(answer("BENIGN"))).reasons, [])
+        reading = self.read(events(answer("BENIGN", unread=["package.json"])))
+        self.assertEqual((reading.reasons, reading.first), ([none], ["package.json"]))
+
+    def test_the_layout_of_the_code_keeps_no_finding_out(self):   # D-247
+        for code, evidence, found in (
+                (b"ev\0il(process.env)\n", "ev\ufffdil(process.env)", True), (b"ev\0il(process.env)\n", "ev\0il(process.env)", True),
+                (b"a\n(\nb\n,\nc\n)\n;\nd\n", "a\n(\nb\n,\nc\n)", True), (b"a\n(\nb\n", "a ( b", False), (b"a\n(\nb\n,\nc\n", "a\n(\nx\n,\nc\n", False),
+                (b"evil\x0c(\x0cenv\x0c)", "evil\x0c(\x0cenv\x0c)", True), ("evil\u2028(env)".encode(), "evil\u2028(env)", True),
+                (b"x\r\nevil(env)\r\n", "x\r\nevil(env)", True), (b"evil(\xe9nv)", "evil(\ufffdnv)", True), (b"other code\n", "evil(env)", False),
+                (b"other code\n", "\n \n", False), (b"x()\nevil(env)\n", "an invented line\n  evil(env)", True),
+                ("evil\u2028(env)".encode(), "evil\u2028(env)\n...", True)):
+            with self.subTest(code=code, evidence=evidence):
+                (self.fetched.tree / "x.js").write_bytes(code)
+                self.assertEqual(reader.quoted({"file": "x.js", "evidence": evidence}, self.fetched.tree), found)
 
     def test_the_limit_counts_names_and_what_they_become(self):   # D-241
         fetched = self.again(**{"n" * 200: "", "\u202e" * 60: ""})
@@ -556,7 +588,7 @@ class Command(Base):
         extra = [("package/a.node", "file", "\0"), ("package/a.node", "file", "again"), ("package/l", "symlink", "hook.js")]
         for patch, extra, output, code, words in (
                 ({"WHOLE_MAX": 0}, (), with_reads(events(answer("BENIGN")), {"hook.js": HOOK, "package.json": "{}"}), 3,
-                 "npm: nothing found; 1 of 4 file(s) read whole, 1 in part; "),
+                 "npm: nothing found; 1 of 4 file(s) read whole, 1 in part, 2 not read whole with a name that often runs first; "),
                 ({}, extra, benign, 3, "events.json; 4 of 5 file(s) read whole, "
                  "1 not text, so that nobody checked them, 1 left out of the copy; "),
                 ({}, extra[2:], events(answer("BENIGN")), 0, "npm: nothing found; all 4 file(s) read; "),
@@ -565,7 +597,7 @@ class Command(Base):
                 ({}, [("package/twice.js", "file", "1"), ("package/twice.js", "file", "2")], events(answer("BENIGN")), 3,
                  "nothing found; 5 of 5 file(s) read whole, 1 left out of the copy"),
                 ({}, (), events(answer("INCONCLUSIVE")), 1, "npm: INCONCLUSIVE INCONCLUSIVE; all 4 file(s) read; "),
-                ({"WHOLE_MAX": 0}, (), events(answer("BENIGN")), 1, "npm: INCONCLUSIVE BENIGN; 0 of 4 file(s) read whole; ")):
+                ({"WHOLE_MAX": 0}, (), events(answer("BENIGN")), 1, "npm: INCONCLUSIVE BENIGN; 0 of 4 file(s) read whole, 2 not read whole with a name ")):
             with self.subTest(words=words), mock.patch.multiple(reader, **patch) if patch else contextlib.nullcontext(), \
                     mock.patch.object(sys.modules[__name__], "npm_package", functools.partial(npm_package, extra)):
                 (self.st.review_dir("demo") / reader.LOG).unlink(missing_ok=True)
