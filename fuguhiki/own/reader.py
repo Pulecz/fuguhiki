@@ -838,9 +838,15 @@ def prompt(pkg, fetched):
     return "\n".join(lines + [review.fenced("\n".join(files))] * bool(files))
 
 
+# Every character that Python calls white space, to be left out. A table and not split(): that makes an object of each word,
+# about 2 GB for a file of 100 MB (D-248).
+SPACE = dict.fromkeys([*range(9, 14), *range(28, 33), 0x85, 0xa0, 0x1680, *range(0x2000, 0x200b), 0x2028, 0x2029, 0x202f,
+                       0x205f, 0x3000])
+
+
 def quoted(finding, tree):
     """True when the evidence is in the named file of the package: one line of it with at least QUOTE_MIN characters, or all of
-    it when only the white space differs. The publisher chose how the code is laid out, so lines of a few characters or a NUL
+    it, white space left out on both sides. The publisher chose how the code is laid out, so lines of a few characters or a NUL
     in each must not keep a finding out (D-247). Both sides are compared as the prompt shows them."""
     path, why = member_path(str(finding.get("file") or "").removeprefix("/work/tree/").lstrip("/"))
     target = tree / path if path and not why else None
@@ -849,8 +855,8 @@ def quoted(finding, tree):
     text, evidence = as_text(target), str(finding.get("evidence") or "").replace("\0", "\ufffd")
     if any(len(line.strip()) >= QUOTE_MIN and line.strip() in text for line in re.split("[\r\n]", evidence)):
         return True
-    evidence = " ".join(evidence.split())
-    return len(evidence) >= QUOTE_MIN and evidence in " ".join(text.split())
+    evidence = evidence.translate(SPACE)
+    return len(evidence) >= QUOTE_MIN and evidence in text.translate(SPACE)
 
 
 def stopped(events):
@@ -920,11 +926,16 @@ def judge(outcome, events, fetched):
 
 def read_one(pkg, fetched, model, raw_path, claude="claude", timeout=TIMEOUT, wrap=review._sandboxed):
     """One sandboxed call over the unpacked package (D-103's sandbox, read-only tools), judged. `wrap` is the
-    sandbox; a test passes one that leaves the command as it is."""
+    sandbox; a test passes one that leaves the command as it is. An error nobody planned for while the answer is judged is
+    this package's alone, never the end of the run (D-240, D-248)."""
     outcome = review.confined(invoke.run(
         prompt(pkg, fetched), model, SYSTEM, SCHEMA, timeout, claude=claude, tools=review.TOOLS,
         wrap=lambda command: wrap(fetched.tree, command), raw_path=raw_path))
-    return judge(outcome, _events(raw_path), fetched)
+    try:
+        return judge(outcome, _events(raw_path), fetched)
+    except Exception as exc:   # any error at all
+        return Reading(invoke.ERROR, invoke.ERROR, False, False, [], {}, outcome,
+                       [f"the answer cannot be judged: {type(exc).__name__}"])
 
 
 def to_finding(pkg, reading, model):

@@ -534,9 +534,12 @@ def read_whole(outcome, name, tree):
     if tree is None:
         return bool(seen)
     try:
-        lines = (tree / name).read_bytes().decode(errors="replace").removeprefix("\ufeff").split("\n")
+        data = (tree / name).read_bytes()
     except OSError:
         return False   # not in the copy, so nobody read it
+    if data.count(b"\n") > len(seen):
+        return False   # asked before the split, which takes 2 GB for a page read of a file of 100 MB (D-248)
+    lines = data.decode(errors="replace").removeprefix("\ufeff").split("\n")
     if not lines[-1]:
         lines.pop()
     return all(n in seen and seen[n].removeprefix("\ufeff").rstrip("\r") == line.rstrip("\r")

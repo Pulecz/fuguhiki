@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tracemalloc
 import unittest
 import urllib.error
 import zipfile
@@ -423,10 +424,21 @@ class Judge(Base):
         reading = self.read(events(answer("BENIGN", unread=["package.json"])))
         self.assertEqual((reading.reasons, reading.first), ([none], ["package.json"]))
 
+    def test_the_quote_check_takes_little_memory(self):   # D-248: a word an object made 2 GB of 100 MB
+        self.assertEqual(set(reader.SPACE), {i for i in range(sys.maxunicode + 1) if chr(i).isspace()})
+        for word in ("ab ", "\U0001f600 "):
+            with self.subTest(word=word):
+                (self.fetched.tree / "x.js").write_text(word * 300_000)
+                tracemalloc.start()
+                self.addCleanup(tracemalloc.stop)
+                self.assertFalse(reader.quoted({"file": "x.js", "evidence": "evil(\nenv)"}, self.fetched.tree))
+                self.assertLess(tracemalloc.get_traced_memory()[1], 12_000_000)   # split() took 18 and 26 million
+                tracemalloc.stop()
+
     def test_the_layout_of_the_code_keeps_no_finding_out(self):   # D-247
         for code, evidence, found in (
                 (b"ev\0il(process.env)\n", "ev\ufffdil(process.env)", True), (b"ev\0il(process.env)\n", "ev\0il(process.env)", True),
-                (b"a\n(\nb\n,\nc\n)\n;\nd\n", "a\n(\nb\n,\nc\n)", True), (b"a\n(\nb\n", "a ( b", False), (b"a\n(\nb\n,\nc\n", "a\n(\nx\n,\nc\n", False),
+                (b"a\n(\nb\n,\nc\n)\n;\nd\n", "a\n(\nb\n,\nc\n)\n;\nd", True), (b"a\n(\nb\n", "a ( b", False), (b"ev il(\xc2\xa0env )", "evil(env)", True), (b"a\n(\nb\n,\nc\n", "a\n(\nx\n,\nc\n", False),
                 (b"evil\x0c(\x0cenv\x0c)", "evil\x0c(\x0cenv\x0c)", True), ("evil\u2028(env)".encode(), "evil\u2028(env)", True),
                 (b"x\r\nevil(env)\r\n", "x\r\nevil(env)", True), (b"evil(\xe9nv)", "evil(\ufffdnv)", True), (b"other code\n", "evil(env)", False),
                 (b"other code\n", "\n \n", False), (b"x()\nevil(env)\n", "an invented line\n  evil(env)", True),
@@ -608,6 +620,14 @@ class Command(Base):
                     rc, out, _ = self.packages("unused")
                     self.assertEqual(rc, code, out)
                     self.assertIn(f"1 read before: {int(' of ' in words)} in part, {int(output == benign)} with a remark", out)
+
+    def test_an_answer_that_cannot_be_judged_is_one_package(self):   # D-248
+        with mock.patch.object(reader, "judge", side_effect=MemoryError):
+            rc, out, _ = self.packages(events(answer("BENIGN")))
+        self.assertEqual(rc, 1)
+        self.assertIn("1 package(s), 0 flagged, 1 not read", out)
+        self.assertEqual(self.st.reviews("demo", log=reader.LOG)[-1]["reasons"], ["the answer cannot be judged: MemoryError"])
+        self.assertEqual(self.packages(events(answer("BENIGN")))[0], 0)   # and it is read again
 
     def test_other_files_of_the_version_show_in_the_exit_code(self):   # D-245
         fetch = reader.fetch

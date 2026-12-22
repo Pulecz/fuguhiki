@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -1037,6 +1038,19 @@ class Prototype(Base):
         self.assertIn(["--ro-bind", str(self.old.resolve()), sandbox.PROTOTYPE],
                       [argv[i:i + 3] for i in range(len(argv))])
         self.assertNotIn(sandbox.PROTOTYPE, sandbox.reviewer_argv(self.repo, ["claude"], credentials))
+
+    def test_a_page_of_a_huge_file_takes_little_memory(self):   # D-248
+        (self.tmp / "x").write_text("ab\n" * 300_000)
+        outcome = mock.Mock(lines_read={"/work/tree/x": dict.fromkeys(range(1, 2001), "ab")})
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        self.assertFalse(review.read_whole(outcome, "x", self.tmp))
+        self.assertLess(tracemalloc.get_traced_memory()[1], 5_000_000)   # split() took 18 million
+
+    def test_an_empty_line_that_did_not_come_back_was_not_read(self):   # D-245
+        (self.tmp / "x").write_text("a\n\nb")
+        for lines, whole in (({1: "a", 3: "b"}, False), ({1: "a", 2: "", 3: "b"}, True)):
+            self.assertEqual(review.read_whole(mock.Mock(lines_read={"/work/tree/x": lines}), "x", self.tmp), whole)
 
     def test_a_line_that_came_back_cut_short_was_not_read(self):   # D-245
         tree = self.tmp / "tree"
