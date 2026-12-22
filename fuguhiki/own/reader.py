@@ -46,7 +46,7 @@ METADATA_MAX = 64 * 1024 * 1024      # an npm packument carries every version's 
 MEMBERS_MAX = 5000
 UNPACKED_MAX = 100 * 1024 * 1024
 HOSTS = ("registry.npmjs.org", "pypi.org", "files.pythonhosted.org")   # nothing else is fetched (D-233)
-RUNS_FIRST = ("install", "import", "command")   # a file of these stages left unread leaves the package unread (D-233)
+RUNS_FIRST = ("install", "build", "import", "command")   # a file of these stages left unread leaves the package unread (D-233)
 LIST_MAX = 400                        # file lines in the prompt; Glob lists the rest
 LIST_CHARS = 40_000                   # and their length together: a path may have 4,096 characters (D-241)
 FACT_CHARS = 1000                     # of each thing the registry says of a package: a description has no limit of its own
@@ -59,7 +59,7 @@ VERDICTS = ("MALICIOUS", "SUSPICIOUS", "BENIGN", "INCONCLUSIVE")
 FLAGGING = VERDICTS[:2]
 KINDS = ("exfiltration", "download-exec", "decode-exec", "persistence", "surveillance", "destruction", "obfuscation",
          "mismatch", "other")
-STAGES = ("install", "import", "command", "code", "data")
+STAGES = ("install", "build", "import", "command", "code", "data")
 
 # S19's measured prompt and answer schema (RUN.md "The call"), unchanged.
 SCHEMA = {
@@ -140,8 +140,9 @@ class Fetched:
     tree: pathlib.Path
     written: list    # [(relative path, bytes)]
     refused: list    # [(member name, reason)]
-    parts: tuple = ()     # the top directories when the version has both a wheel and an sdist
+    parts: tuple = ()     # the top directories when the version has both a wheel and an sdist, the installed one first
     others: int = 0       # files of this version that were not fetched: wheels for other systems
+    built: bool = False   # an install here runs or builds something from it (D-243)
 
     @property
     def partial(self):
@@ -153,8 +154,9 @@ class Fetched:
     @property
     def opaque(self):
         """The files of machine code, and archives inside the archive. Honest packages are full of them and no model reads
-        them: counted, never a reason for NOT READ (D-242)."""
+        them: counted, never a reason for NOT READ (D-242). Where a build runs, C sources and binary data too."""
         return [path for path, _ in self.written if path.endswith((".pyc", ".pyd", ".dll", ".exe"))
+                or self.built and _installed(path, self.parts) and not DOCUMENT.search(path) and not _may_run(self.tree / path, path)
                 or _head(self.tree / path) in (b"\x7fELF", b"\0asm", b"PK\3\4")]
 
 
@@ -164,8 +166,8 @@ def _head(path):
 
 
 def _installed(path, parts):
-    """Whether a file is in the archive that uv and pip install: the wheel, where a version has one."""
-    return not parts or path.startswith("wheel/")
+    """Whether a file is in the archive that uv and pip install here: the wheel, or the sdist when no wheel fits."""
+    return not parts or path.startswith(parts[0] + "/")
 
 
 @dataclasses.dataclass
@@ -298,7 +300,7 @@ def metadata(pkg):
         times = body.get("time") or {}
         repo = meta.get("repository")
         return {"archives": [{"url": dist["tarball"], "filename": "package.tgz", "part": "",
-                              "integrity": dist.get("integrity") or dist.get("shasum")}], "others": 0,
+                              "integrity": dist.get("integrity") or dist.get("shasum")}], "others": 0, "built": False,
                 "facts": {"description": str(meta.get("description") or ""),
                           "homepage": str(meta.get("homepage") or ""),
                           "repository": str((repo.get("url") if isinstance(repo, dict) else repo) or ""),
@@ -311,6 +313,8 @@ def metadata(pkg):
                     key=lambda u: (wheel_rank(str(u["filename"])) or (99,), str(u["filename"])))
     best = [rank for u in wheels if (rank := wheel_rank(str(u["filename"])))][:2]
     picked = [("wheel", u) for u in wheels[:1]] + [("sdist", u) for u in sdists[:1]]
+    if not best:   # no wheel fits this machine: the sdist is built, and comes first here (D-243)
+        picked.reverse()
     if not picked:
         return None
     project = _json(f"https://pypi.org/pypi/{quoted}/json") or {}
@@ -320,7 +324,7 @@ def metadata(pkg):
                           "part": part if len(picked) > 1 else ""} for part, u in picked],
             "tied": len(best) == 2 and best[0] == best[1] or not best and len(sdists) > 1,
             "others": len(urls) - len(picked), "known": {_listed(u) for u in urls},
-            "installs": _listed((picked[0] if best else picked[-1])[1]),
+            "installs": _listed(picked[0][1]), "built": picked[0][0] == "sdist",
             "facts": {"description": str(info.get("summary") or ""), "homepage": str(info.get("home_page") or ""),
                       "repository": json.dumps(info.get("project_urls") or {}, sort_keys=True),
                       "uploaded": str(picked[0][1].get("upload_time_iso_8601") or ""),
@@ -743,23 +747,29 @@ def _fetch_into(tree, meta, pinned):
         for path, n in files:
             target = tree / part / path
             digest = hashlib.sha256(target.read_bytes()).digest()
-            if part == "sdist" and any(path == name or path.endswith("/" + name) for name in held.get(digest, ())):
-                target.unlink()   # the wheel holds the same file: read once. Under another name it may run elsewhere.
+            if any(there != part and (f"/{path}".endswith(f"/{name}") if part == "sdist" else f"/{name}".endswith(f"/{path}"))
+                   for there, name in held.get(digest, ())):
+                target.unlink()   # the installed archive holds the same file: read once. Under another name it may run elsewhere.
                 continue
-            held.setdefault(digest, []).append(path)
+            held.setdefault(digest, []).append((part, path))
             written.append((posixpath.join(part, path), n))
     parts = tuple(a["part"] for a in meta["archives"] if a["part"])
     try:   # each manifest npm or a build reads must be readable here; later it would end the run (D-240)
-        run_order(fast.NPM if "integrity" in meta["archives"][0] else fast.PYPI, tree, written, parts)
+        order = run_order(fast.NPM if "integrity" in meta["archives"][0] else fast.PYPI, tree, written, parts, meta["built"])
     except ReaderError as exc:
         return None, str(exc)
-    return Fetched(meta["archives"][0]["url"], size, meta["facts"], tree, written, refused, parts, meta["others"]), "read"
+    return Fetched(meta["archives"][0]["url"], size, meta["facts"], tree, written, refused, parts, meta["others"],
+                   meta["built"] or any(at == "build" or at == "install" and path.endswith(".gyp") for at, path, _ in order)), "read"
 
 
 # --- the call -------------------------------------------------------------------------------------------------------
 
+HOOKS = ("preinstall", "install", "postinstall")
 HOOKS_MAX = 10_000
 RUNNER = re.compile(r"npm|yarn|bun|npx|run-[sp]\b|--run\b")   # what runs the other scripts of a package.json; pnpm is one
+PLAIN = {"node", "cd", "echo", "exit", "true"}   # commands that build nothing by themselves
+NPM_LIKE = {"npm", "pnpm", "yarn"}   # neither do these, unless they install or run something else than a script
+NPM_MORE = {"install", "i", "ci", "add", "link", "rebuild", "exec", "x", "dlx", "explore"}
 WORD = re.compile(r"[^\s\"'`;&|()<>=]+")   # of a shell command
 BUNDLED = re.compile(r"(?:node_modules/(?:@[^/]+/)?[^/]+/)+package\.json")   # npm runs a bundled package's hooks too
 NODE_TRIES = ("", ".js", ".json", ".node", ".cjs", ".mjs", "/package.json", "/index.js", "/index.json", "/index.node")
@@ -775,10 +785,10 @@ def _manifest(tree, path="package.json"):
     except (OSError, ValueError, RecursionError) as exc:
         raise ReaderError(f"package.json cannot be read ({type(exc).__name__})") from None
     scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
-    hooks = " ".join(str(scripts.get(k, "")) for k in ("preinstall", "install", "postinstall", "prepare"))
-    others = scripts.keys() - {"preinstall", "install", "postinstall", "prepare"}
+    hooks = "\n".join(str(scripts.get(k, "")) for k in HOOKS)   # `prepare` runs for a git source only
+    others = scripts.keys() - set(HOOKS)
     if RUNNER.search(hooks) or others & set(WORD.findall(hooks)):   # `npm run x` runs prex, x, postx; `npm t` "test" (D-242)
-        hooks = " ".join(map(str, scripts.values()))
+        hooks = "\n".join(map(str, scripts.values()))
     if len(hooks) > HOOKS_MAX:
         raise ReaderError(f"install scripts of more than {HOOKS_MAX:,} characters")
     return pkg, hooks
@@ -813,7 +823,12 @@ BESIDE = re.compile(r"^[^/]+\.data/(?:purelib|platlib|data/lib(?:64)?/python\d[^
 INERT = re.compile(r"^[^/]+\.data/(?:headers|data/(?:share|etc|include))/")
 SOURCES = (".py", ".js", ".mjs", ".cjs", ".ts", ".sh")
 STARTUP = (".pth", ".start")   # read each time Python starts; .start since Python 3.15 (PEP 829)
-BUILDS = ("setup.py", "setup.cfg", "pyproject.toml", "hatch_build.py", "meson.build", "CMakeLists.txt", "build.rs")
+CUSTOMIZE = re.compile(r"(?:^|/)(?:site|user)customize(?:/__init__)?\.py$")   # so are these, from any folder a .pth file adds
+BUILDS = ("setup.py", "setup.cfg", "pyproject.toml", "hatch_build.py", "meson.build", "CMakeLists.txt", "Cargo.toml", "build.rs")
+UNSAID = ("__init__.py", "index.js", "index.cjs", "index.mjs", "meson.build", "CMakeLists.txt", "Cargo.toml", "build.rs")   # found by their folder
+LOADS = re.compile(r"^.*(?:import|backend|run_path|exec|attr|cmdclass).*$", re.M)
+COMPILED = re.compile(r"\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|f|f90|s|asm|m|mm|cu)$", re.I)
+DOCUMENT = re.compile(r"\.(?:md|rst|txt|html?|css|svg|pot?|csv|pyi)$|(?:^|/)(?:licen[sc]e|copying|authors|readme|pkg-info|manifest\.in|py\.typed|\.git[^/]*)$", re.I)
 ASIDE = re.compile(r"(?:tests?|docs?|examples?|benchmarks?)/")
 BUILD_STEPS = 30
 BUILD_MAX = 2_000_000   # characters; their words are held in memory
@@ -830,42 +845,82 @@ def _words(text):
     return set(re.findall(r"\w+", text)) | set(re.findall(r"\w+", unicodedata.normalize("NFKC", text)))   # as Python does
 
 
-def _python_first(tree, sizes, parts):
-    """{path: stage} of what runs first and has no fixed name, in the archive that gets installed (D-242). A file is taken
-    as named when each part of its path is a word in what names it: `tools.cmd.B`, `from tools import cmd` and a
-    `backend-path` all name tools/cmd.py, and nothing here has to read them as Python or a build tool would."""
-    files = {path: BESIDE.sub("", path.removeprefix("wheel/") if parts else path) for path in sizes if _installed(path, parts)}
+def _builds(hooks):
+    """Whether the text of install scripts starts anything that may run more files than it names (D-243)."""
+    commands = [words for part in re.split(r"[;&|\n]", hooks) if (words := WORD.findall(part))]
+    return any(first not in PLAIN | NPM_LIKE or first in NPM_LIKE and NPM_MORE & set(rest) for first, *rest in commands)
+
+
+def _path_words(inner):
+    """The words that name a file: those of its path, without what no text has to say."""
+    folder, base = posixpath.split(inner)
+    return (_words(folder) | (set() if base in UNSAID else _words(posixpath.splitext(base)[0]))) - {"src", "node_modules"}
+
+
+def _follow(tree, sizes, stage, code, new):
+    """Give `install` to each file of `code`, {path: its words}, that the files `new` name, then to what those name. A file
+    counts as named when each part of its path is a word in the text: `tools.cmd.B`, `from tools import cmd` and a
+    `backend-path` all name tools/cmd.py, and nothing here has to read them as Python or a build tool would. The
+    `__init__` of a package needs a line that loads it: every build names its own package."""
+    words, loaded = set(), set()
+    for _ in range(BUILD_STEPS):
+        text = _named(tree, new, sizes)
+        words |= _words(text)
+        loaded |= _words(" ".join(LOADS.findall(text)))
+        new = [path for path, its in code.items() if its and stage.get(path) != "install"
+               and its <= (loaded if path.endswith("/__init__.py") else words)]
+        if not new:
+            return
+        stage.update(dict.fromkeys(new, "install"))
+    raise ReaderError(f"a build of more than {BUILD_STEPS} steps (D-242)")
+
+
+def _may_run(path, inner, named=False):
+    """Whether a build could run the file: any text but what a compiler takes, and documents that no build names (D-243)."""
+    if posixpath.basename(inner) not in UNSAID and (COMPILED.search(inner) or not named and DOCUMENT.search(inner)):
+        return False
+    with open(path, "rb") as f:
+        return inner.endswith(SOURCES) or b"\0" not in f.read(8192)
+
+
+def _python_first(tree, sizes, parts, built):
+    """{path: stage} of what runs first and has no fixed name, in the archive that gets installed (D-242). A build may
+    run any file of its archive, so each is at least opened; what the build names is read whole (D-243)."""
+    files = {path: BESIDE.sub("", path.split("/", 1)[1] if parts else path) for path in sizes if _installed(path, parts)}
     stage, packages = {}, {posixpath.dirname(inner) for inner in files.values() if posixpath.basename(inner) == "__init__.py"}
     code = {}
     for path, inner in files.items():
         if ".data/" in inner and re.match(r"[^/]+\.data/", inner) and not INERT.match(inner):
             stage[path] = "install" if inner.endswith("/pyvenv.cfg") else "command"
-        if not inner.endswith((".py", ".sh", ".rs", ".build", ".cmake", "/CMakeLists.txt")):
+        if not inner.endswith((".py", ".sh", ".rs", ".build", ".cmake", "/CMakeLists.txt", "/Cargo.toml")):
             continue
-        code[path] = _words(posixpath.splitext(inner)[0]) - {"__init__"}
+        code[path] = _path_words(inner)
         above = list(itertools.accumulate(posixpath.dirname(inner).split("/"), posixpath.join))
         first = next((folder for folder in above if folder in packages), None)
         if inner.endswith(".py") and not ASIDE.match(inner.removeprefix("src/")) and ".data/" not in inner and (
                 first is None or inner == first + "/__init__.py"):   # no `__init__` above it runs before it
-            stage[path] = "import"
+            stage[path] = "install" if CUSTOMIZE.search(inner) else "import"
 
     words = _words(_named(tree, [path for path in files if posixpath.basename(path) == "entry_points.txt"], sizes))
     for path, its in code.items():
         if its and its <= words:
             stage.setdefault(path, "command")
-    new, words = [path for path, inner in files.items() if inner in BUILDS or "/" not in inner and inner.endswith(STARTUP)], set()
+    startup = [path for path, inner in files.items() if "/" not in inner and inner.endswith(STARTUP)]
+    words = _words(_named(tree, startup, sizes))
+    stage.update(dict.fromkeys(startup + [path for path, its in code.items() if its and its <= words], "install"))
+    new = [path for path, inner in files.items() if inner in BUILDS]
     stage.update(dict.fromkeys(new, "install"))
-    for _ in range(BUILD_STEPS):   # what a build runs may name the next file
-        words |= _words(_named(tree, new, sizes))
-        new = [path for path, its in code.items() if its and its <= words and stage.get(path) != "install"
-               and not (stage.get(path) == "import" and path.endswith("/__init__.py"))]   # every build names its package
-        if not new:
-            return stage
-        stage.update(dict.fromkeys(new, "install"))
-    raise ReaderError(f"a build of more than {BUILD_STEPS} steps (D-242)")
+    if built:
+        _follow(tree, sizes, stage, code, new)
+        named = {word for path, at in stage.items() if at == "install"
+                 for word in re.findall(r"[\w.-]+", _named(tree, [path], {path: 0}))}   # `exec(open("notes.txt").read())`
+        for path, inner in files.items():
+            if path not in stage and _may_run(tree / path, inner, posixpath.basename(inner) in named):
+                stage[path] = "build"
+    return stage
 
 
-def run_order(registry, tree, written, parts=()):
+def run_order(registry, tree, written, parts=(), built=False):
     """[(stage, path, bytes)]: install time first, then what loads on import, the commands, other code, then data.
     `parts` are the top directories of a version's wheel and sdist when both are there."""
     sizes = dict(written)
@@ -873,21 +928,29 @@ def run_order(registry, tree, written, parts=()):
     if registry == fast.NPM:   # one without a package.json raises: node and node-gyp run its files all the same (D-238)
         pkg, hooks = _manifest(tree)
         stage = {path: "install" for path in sizes if path in hooks}
+        said, opened, named = [], set(), set()
         for manifest in [path for path in sizes if path == "package.json" or BUNDLED.fullmatch(path)]:
             base = manifest.removesuffix("package.json")
             stage[manifest] = "install"
-            for word in WORD.findall(_manifest(tree, manifest)[1]):
+            said.append(_manifest(tree, manifest)[1])
+            if base + "binding.gyp" in sizes or _builds(said[-1]):   # a build may run any file (D-243)
+                opened.update(path for path in sizes if path.startswith(base))
+            for word in WORD.findall(said[-1]):
                 stage.update(dict.fromkeys(_node_files(base + word, sizes), "install"))
-        built = [path.removesuffix("binding.gyp") for path in sizes if posixpath.basename(path) == "binding.gyp"
-                 and path.removesuffix("binding.gyp") + "package.json" in stage]
-        gyps = {path: max(above, key=len) for path in sizes if path.endswith((".gyp", ".gypi"))
-                and (above := [base for base in built if path.startswith(base)])}
-        _named(tree, gyps, sizes)   # their size together
-        for gyp, base in gyps.items():   # with a binding.gyp npm runs `node-gyp rebuild` though no script says so
-            stage[gyp] = "install"
-            for word in set(WORD.findall(_named(tree, [gyp], sizes))):   # an action runs a script; C sources are compiled
-                stage.update((path, "install") for folder in {base, posixpath.dirname(gyp) + "/"}
-                             for path in _node_files(folder + word, sizes) if path.endswith(SOURCES))
+        gypped = [path.removesuffix("binding.gyp") for path in sizes if posixpath.basename(path) == "binding.gyp"
+                  and path.removesuffix("binding.gyp") + "package.json" in stage]
+        gyps = [path for path in sizes if path.endswith((".gyp", ".gypi")) and any(map(path.startswith, gypped))]
+        stage.update(dict.fromkeys(gyps, "install"))   # with a binding.gyp npm runs `node-gyp rebuild` though no script says so
+        words = _words("\n".join([*said, _named(tree, gyps, sizes)]))   # `cd lib && node x`, `<(module_root_dir)/x.js`
+        stage.update((path, "install") for path in sizes if path.endswith(SOURCES) and (its := _path_words(path)) and its <= words)
+        stage.update((path, "install") for path in sizes if _words(path) <= words and _may_run(tree / path, path, True))
+        for path in [path for path, at in stage.items() if at == "install" and posixpath.basename(path) != "package.json"]:
+            for word in set(WORD.findall(_named(tree, [path], sizes))):   # what it loads is opened; the model follows from there
+                named.update(_node_files(posixpath.join(posixpath.dirname(path), word), sizes))
+        for manifest in [path for path in named if path.endswith("/package.json")]:   # `require("./lib")` runs its `main`
+            with contextlib.suppress(ReaderError):
+                named.update(_node_files(posixpath.join(posixpath.dirname(manifest), str(_manifest(tree, manifest)[0].get("main"))), sizes))
+        stage.update((path, "build") for path in opened | named if path not in stage and _may_run(tree / path, path, path in named))
         entries = [pkg.get("main") or "index.js"]
         if not _node_files(entries[0], sizes):
             entries.append("index.js")   # node's own fallback
@@ -917,12 +980,12 @@ def run_order(registry, tree, written, parts=()):
                 if path.count("/") == top:
                     stage.setdefault(path, "import")
     else:
-        stage = _python_first(tree, sizes, parts)
+        stage = _python_first(tree, sizes, parts, built)
     for path in sizes:
         base = posixpath.basename(path)
         inner = BESIDE.sub("", path.split("/", 1)[1] if parts else path)
         if registry == fast.PYPI and (base in ("setup.py", "pyproject.toml", "setup.cfg") and "/" not in inner
-                                      or base.endswith(STARTUP)):
+                                      or base.endswith(STARTUP) or CUSTOMIZE.search(inner)):
             stage.setdefault(path, "install")
         elif registry == fast.PYPI and (base == "__init__.py" and inner.count("/") <= 2
                                         or inner.endswith(".py") and "/" not in inner):   # six is one file, six.py
@@ -940,7 +1003,7 @@ def run_order(registry, tree, written, parts=()):
 def prompt(pkg, fetched):
     """The user message: everything the publisher wrote, the name and the file names included, between data markers
     (D-233)."""
-    ordered = run_order(pkg.registry, fetched.tree, fetched.written, fetched.parts)
+    ordered = run_order(pkg.registry, fetched.tree, fetched.written, fetched.parts, fetched.built)
     data = [shown(line)[:FACT_CHARS] for line in (
         f"Package: {pkg.name} {pkg.version}", *(f"{k.capitalize()}: {v or '(none)'}" for k, v in fetched.facts.items()))]
     files, room = [], LIST_CHARS
@@ -955,9 +1018,12 @@ def prompt(pkg, fetched):
     lines = [f"Registry: {pkg.registry}. What the registry says of the package, as its publisher wrote it:",
              review.fenced("\n".join(data))]
     if fetched.parts:
-        lines.append("The version has a built wheel and a source archive, under wheel/ and sdist/; a source file with the "
-                     "same bytes as one of the wheel's is under wheel/ only. Code that is in one of them alone, or "
-                     "differs, is worth a look.")
+        lines.append("The version has a built wheel and a source archive, under wheel/ and sdist/; an install here takes "
+                     f"{fetched.parts[0]}/, and a file with the same bytes in both is there only. Code that is in one of "
+                     "them alone, or differs, is worth a look.")
+    if fetched.built:
+        lines.append("An install here runs or builds something from these files: open each file of the stage build, since it "
+                     "may run then.")
     lines += [f"{len(ordered)} file(s) under /work/tree; {len(fetched.refused)} archive member(s) refused "
               "(links, devices, paths outside the package, over the cap).",
               f"Read each file of the stages {', '.join(RUNS_FIRST[:-1])} and {RUNS_FIRST[-1]}, the install ones whole: "
@@ -1041,7 +1107,7 @@ def read_one(pkg, fetched, model, raw_path, claude="claude", timeout=TIMEOUT, wr
     outcome = review.confined(invoke.run(
         prompt(pkg, fetched), model, SYSTEM, SCHEMA, timeout, claude=claude, tools=review.TOOLS,
         wrap=lambda command: wrap(fetched.tree, command), raw_path=raw_path))
-    first = [(stage, path) for stage, path, _ in run_order(pkg.registry, fetched.tree, fetched.written, fetched.parts)
+    first = [(stage, path) for stage, path, _ in run_order(pkg.registry, fetched.tree, fetched.written, fetched.parts, fetched.built)
              if stage in RUNS_FIRST]
     return judge(outcome, _events(raw_path), fetched.tree, first, len(fetched.partial))
 

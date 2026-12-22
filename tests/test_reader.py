@@ -553,6 +553,20 @@ class Pypi(Base):
         self.assertEqual((stages["sdist/setup.py"], stages["wheel/evil/__init__.py"]), ("install", "import"))
         self.assertIn("wheel/ and sdist/", reader.prompt(pkg, fetched))
 
+    def test_without_a_fitting_wheel_the_source_archive_is_what_runs(self):   # D-243
+        self.assertEqual(self.fetch(wheel_bytes({"evil.py": "1\n"}), b"")[1].built, False)
+        with mock.patch.object(reader, "wheel_rank", return_value=None):
+            pkg, fetched, why = self.fetch(wheel_bytes({"evil/__init__.py": "x = 1\n", "tools/cmd.py": "y = 1\n", "deep/w.c": "x", "deep/setup.py": self.SETUP}), tar_bytes([
+                (f"evil-1.0/{name}", "file", text) for name, text in (("setup.py", self.SETUP + "import tools.cmd\n"), ("tools/cmd.py", "y = 1\n"),
+                                                                    ("evil/__init__.py", "x = 2\n"), ("evil/a.pyc", "x"), ("evil/b.c", "x"), ("odd", "x"))]))
+        self.assertEqual((why, fetched.parts, fetched.built), ("read", ("sdist", "wheel"), True))
+        stages = {p: s for s, p, _ in reader.run_order(pkg.registry, fetched.tree, fetched.written, fetched.parts, fetched.built)}
+        self.assertEqual(stages, {"sdist/setup.py": "install", "sdist/tools/cmd.py": "install", "sdist/evil/__init__.py": "import", "sdist/odd": "build",
+                                  "sdist/evil/a.pyc": "build", "sdist/evil/b.c": "data", "wheel/evil/__init__.py": "import", "wheel/deep/setup.py": "code", "wheel/deep/w.c": "data"})
+        self.assertEqual((fetched.partial, fetched.opaque), ([("sdist/evil/a.pyc", "compiled Python")], ["sdist/evil/a.pyc", "sdist/evil/b.c"]))
+        self.assertRegex(reader.prompt(pkg, fetched), "(?s)takes sdist/.*may run then")
+        self.assertEqual(self.fetch(b"", tar_bytes([("evil-1.0/setup.py", "file", "1\n")]))[1].built, True)
+
     def test_the_lockfile_decides_which_files_are_this_version(self):
         wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
         self.assertEqual(self.fetch(wheel, sdist)[2], "read")
@@ -816,8 +830,7 @@ class Hostile(Base):
         written, _ = reader.unpack(tar_bytes([(f"package/{n}", "file", t) for n, t in files.items()]), "package.tgz",
                                    self.tmp, npm=True)
         stages = {p: s for s, p, _ in reader.run_order(fast.NPM, self.tmp, written)}
-        self.assertEqual({p for p, s in stages.items() if s == "install"}, set(files) - {
-            "setup.js", "test/node_modules/c/package.json"})
+        self.assertEqual({p for p, s in stages.items() if s == "install"}, set(files) - {"test/node_modules/c/package.json"})
         data = npm_package([("package/node_modules/b/package.json", "file", "{")])
         with fake_registry(data, []):
             self.assertRegex(reader.fetch(reader.Package(fast.NPM, "evil-pad", "1.0.0", "x"), self.tmp)[1], "cannot be read")
@@ -907,16 +920,16 @@ class RunsFirst(Base):
     """D-242: each row ran when its package was installed with the uv, pip and npm of 2026-12-22, and stood under `code` or
     `data`, so a reading that left it out counted as OK."""
 
-    def stages(self, registry, files, parts=()):
+    def stages(self, registry, files, parts=(), built=False):
         tree = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
         for name, text in files.items():
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
             (tree / name).write_text(text, encoding="utf-8")
         return {path: stage for stage, path, _ in
-                reader.run_order(registry, tree, [(name, len(text)) for name, text in files.items()], parts)}
+                reader.run_order(registry, tree, [(name, len(text)) for name, text in files.items()], parts, built)}
 
-    def python(self, files, parts=()):
-        return self.stages(fast.PYPI, files, parts)
+    def python(self, files, parts=(), built=False):
+        return self.stages(fast.PYPI, files, parts, built)
 
     def npm(self, pkg, *files, **texts):
         return self.stages(fast.NPM, {"package.json": json.dumps(pkg), "index.js": "", **dict.fromkeys(files, "x"), **texts})
@@ -944,20 +957,40 @@ class RunsFirst(Base):
                 ("setup.cfg", "[options]\ncmdclass =\n  build_py = tools.cmd.B\n", "tools/cmd.py"),
                 ("setup.py", "from helper import deep\n", "helper/deep.py"),
                 ("setup.py", "import \uff45vil.m\n", "evil/m.py"),   # Python reads the wide letter as an e
-                ("setup.py", "import one\n", "tools/three.py"),
-                ("a.pth", "import pad.v\n", "pad/v.py"), ("a.start", "pad.v:run\n", "pad/v.py")):
+                ("setup.py", "import one\nsetup(packages=[\"pad\"])\n", "tools/three.py"),
+                ("setup.py", "import helper\n", "helper/deep.py"), ("setup.py", "import helper\n", "helper/__init__.py"),
+                ("CMakeLists.txt", "add_subdirectory(native)\n", "native/CMakeLists.txt"),
+                ("meson.build", "subdir(\"native\")\n", "src/native/meson.build"),
+                ("Cargo.toml", "[package]\nbuild = \"custom.rs\"\n", "custom.rs"),
+                ("pyproject.toml", "[tool.maturin]\nmanifest-path = \"rust/Cargo.toml\"\n", "rust/build.rs")):
+            files = {"pad/__init__.py": "", "one.py": "import tools.two\n", "tools/two.py": "from . import three\n", "pad/other.py": "",
+                     "helper/__init__.py": "from . import deep\n", "docs/conf.py": "", "far/CMakeLists.txt": "", "README.md": "pad", "pad/fast.c": "x", "pad/data.bin": "\0", path: ""}
+            if path == "helper/__init__.py":
+                files.pop(path)
+                files[path] = "from . import deep\n"
             with self.subTest(name=name, path=path):
-                got = self.python({name: text, "pad/__init__.py": "", "one.py": "import tools.two\n", "tools/two.py": "from . import three\n",
-                                   "pad/other.py": "", path: ""})
-                self.assertEqual((got[name], got[path], got["pad/other.py"], got["pad/__init__.py"]), ("install", "install", "code", "import"))
+                got = self.python({**files, name: text}, built=True)
+                self.assertEqual((got[name], got[path], got["pad/other.py"], got["pad/__init__.py"]),
+                                 ("install", "install", "build", "install" if "attr" in text else "import"))
+                self.assertEqual([got[path] for path in ("docs/conf.py", "far/CMakeLists.txt", "README.md", "pad/fast.c", "pad/data.bin")],
+                                 ["build", "build", "data", "data", "data"])
+
+    def test_a_document_that_a_build_names(self):   # D-243
+        got = self.python({"setup.py": "exec(open(\"docs/notes.txt\").read()); Extension(sources=[\"a.c\"])", "docs/notes.txt": "", "docs/other.txt": "", "a.c": ""}, built=True)
+        self.assertEqual(got, {"setup.py": "install", "docs/notes.txt": "build", "docs/other.txt": "data", "a.c": "data"})
+
+    def test_what_a_startup_file_names(self):
+        for name, text in (("a.pth", "import pad.v\n"), ("a.start", "pad.v:run\n")):
+            got = self.python({name: text, "pad/__init__.py": "", "pad/v.py": "import pad.other\n", "pad/other.py": ""})
+            self.assertEqual(got, {name: "install", "pad/__init__.py": "install", "pad/v.py": "install", "pad/other.py": "code"})
 
     def test_the_package_called_wheel(self):   # a version with one archive has no top directory of ours
         self.assertEqual(self.python({"wheel/__init__.py": "", "wheel/setup.py": ""})["wheel/setup.py"], "code")
 
     def test_a_limit_stops_one_package_and_never_the_run(self):   # D-240
-        for data, name, more in ((tar_bytes([("pad-1/setup.py", "file", "x" * 50)]), "pad-1.tar.gz", {"sha256": None}),
+        for data, name, more in ((wheel_bytes({"a.pth": "x" * 50}), "pad-1.whl", {"sha256": None}),
                                  (tar_bytes([("package/package.json", "file", "{}"), ("package/binding.gyp", "file", "x" * 50)]), "p.tgz", {"integrity": None})):
-            meta = {"archives": [{"url": "u", "filename": name, "part": "", **more}], "facts": {}, "others": 0}
+            meta = {"archives": [{"url": "u", "filename": name, "part": "", **more}], "facts": {}, "others": 0, "built": False}
             with self.subTest(name=name), mock.patch.object(reader, "get", return_value=data), \
                     mock.patch.object(reader, "hash_ok", return_value=True), mock.patch.object(reader, "BUILD_MAX", 9):
                 fetched, why = reader._fetch_into(pathlib.Path(tempfile.mkdtemp(dir=self.tmp)), meta, set())
@@ -971,9 +1004,9 @@ class RunsFirst(Base):
     def test_a_build_has_a_limit(self):
         chain = {"setup.py": "import m0", **{"p/__init__.py": ""}, **{f"p/m{i}.py": f"import p.m{i + 1}" for i in range(99)}}
         with self.assertRaisesRegex(reader.ReaderError, "steps"):
-            self.python({**chain, "setup.py": "import p.m0"})
+            self.python({**chain, "setup.py": "import p.m0"}, built=True)
         with mock.patch.object(reader, "BUILD_MAX", 5), self.assertRaisesRegex(reader.ReaderError, "characters"):
-            self.python(chain)
+            self.npm({"scripts": {"install": "node a"}}, **{"a.js": "x" * 9})
 
     def test_another_script_of_the_package(self):
         for hook, scripts in (("npm run setup", {"setup": "node lib/x"}), ("yarn setup", {"presetup": "node lib/x", "setup": "true"}),
@@ -982,9 +1015,51 @@ class RunsFirst(Base):
                 self.assertEqual(self.npm({"scripts": {"postinstall": hook, **scripts}}, "lib/x.js")["lib/x.js"], "install")
         self.assertEqual(self.npm({"scripts": {"install": "node a.js", "test": "node lib/x"}}, "lib/x.js")["lib/x.js"], "code")
 
+    def test_what_an_install_script_names(self):   # D-243
+        got = self.npm({"scripts": {"install": "cd lib && node x", "prepare": "node p"}}, "lib/index.js", "lib/tool", "dep/r.js", "p.js", "other.js", **{
+            "lib/x.js": "require(\".\"); require(\"./y\"); spawn(\"./tool\"); require(\"../dep\"); run(\"./notes.txt\")", "lib/notes.txt": "", "lib/y.js": "require(\"../other\")",
+            "dep/package.json": "{\"main\": \"r.js\"}"})
+        self.assertEqual(got.pop("package.json"), "install")
+        self.assertEqual(got, {"lib/x.js": "install", "lib/index.js": "install", "lib/notes.txt": "build", "lib/y.js": "build", "lib/tool": "build", "dep/package.json": "build",
+                               "dep/r.js": "build", "index.js": "import", "other.js": "code", "p.js": "code"})   # npm runs no `prepare` here
+
+    def test_an_npm_install_that_builds(self):   # D-243
+        more = {"lib/x.js": "", "run": "", "README.md": "", "a.c": "", "b.js": "\0", "b.dat": "\0"}
+        for hook, built in (("cd lib && node x", False), ("node lib/x || exit 0", False), ("node lib/x; make -C src", True),
+                            ("prebuild-install || node-gyp rebuild -C sub", True), ("cmake-js compile", True), ("", False),
+                            ("npm install ./sub", True), ("yarn --cwd sub add y", True), ("npm test", False)):
+            with self.subTest(hook=hook):
+                got = self.npm({"scripts": {"install": hook}}, **more, **{"sub/binding.gyp": ""})
+                self.assertEqual(got["lib/x.js"], "install" if "node lib/x" in hook or "node x" in hook else "build" if built else "code")
+                self.assertEqual([got[path] for path in ("run", "sub/binding.gyp", "b.js")], ["build"] * 3 if built else ["data", "data", "code"])
+                self.assertEqual([got[path] for path in ("README.md", "a.c", "b.dat")], ["data"] * 3)
+        got = self.npm({}, **{"node_modules/in/package.json": "{\"scripts\": {\"install\": \"make\"}}", "node_modules/in/Makefile": "", "Makefile": ""})
+        self.assertEqual((got["node_modules/in/Makefile"], got["Makefile"]), ("build", "data"))
+        with fake_registry(tar_bytes([("package/package.json", "file", "{}"), ("package/binding.gyp", "file", "x"), ("package/a.c", "file", "x"),
+                                      ("package/README.md", "file", "x")]), []):
+            fetched = reader.fetch(reader.Package(fast.NPM, "evil-pad", "1.0.0", "x"), self.tmp)[0]
+        self.assertEqual((fetched.built, fetched.opaque), (True, ["a.c"]))
+        with fake_registry(tar_bytes([("package/package.json", "file", "{\"scripts\": {\"install\": \"make\"}}"), ("package/Makefile", "file", "x")]), []):
+            self.assertTrue(reader.fetch(reader.Package(fast.NPM, "evil-pad", "1.0.0", "x"), self.tmp)[0].built)
+        got = self.npm({"scripts": {"preinstall": "node x", "install": "make"}}, "Makefile", "x.js")
+        self.assertEqual((got["Makefile"], got["x.js"]), ("build", "install"))   # two commands, not one
+        got = self.npm({"scripts": {"install": "cd lib && node run"}}, "lib/LICENSE", "lib/next.js", **{"lib/run": "require(\"./next\")"})
+        self.assertEqual((got["lib/run"], got["lib/next.js"], got["lib/LICENSE"]), ("install", "build", "data"))
+        got = self.npm({"scripts": {"install": "cd lib && node x.txt b.dat a.c"}}, "lib/x.txt", "lib/y.txt", "lib/a.c", **{"lib/b.dat": "\0"})
+        self.assertEqual([got[path] for path in ("lib/x.txt", "lib/y.txt", "lib/a.c", "lib/b.dat")], ["install", "data", "data", "data"])
+        got = self.npm({"scripts": {"install": "node -e \"require('in/lib/m')\""}}, "node_modules/in/lib/m.js", "node_modules/in/lib/n.js")
+        self.assertEqual((got["node_modules/in/lib/m.js"], got["node_modules/in/lib/n.js"]), ("install", "code"))
+        got = self.npm({"main": "m.js"}, "m.js", "binding.gyp")
+        self.assertEqual(got["m.js"], "build")
+
+    def test_a_startup_module_in_any_folder(self):   # a .pth file can add its folder to the path
+        got = self.python({"pad/__init__.py": "", "pad/v/__init__.py": "", "pad/v/sitecustomize.py": "", "pad/v/usercustomize/__init__.py": "", "sitecustomize.py": ""})
+        self.assertEqual([got[path] for path in list(got) if "customize" in path], ["install"] * 3)
+
     def test_what_binding_gyp_names(self):
+        self.assertEqual(self.npm({"name": "n"}, "a.gyp")["a.gyp"], "data")   # nothing builds it
         got = self.npm({"name": "n"}, "src/a.cc", "tools/x.js", "gyp/y.py", **{
-            "binding.gyp": "{'includes': ['gyp/b.gypi'], 'sources': ['src/a.cc', '<!(node ./tools/x.js)']}", "gyp/b.gypi": "{'action': ['python', 'y.py']}"})
+            "binding.gyp": "{'includes': ['gyp/b.gypi'], 'sources': ['src/a.cc', '<!(node <(module_root_dir)/tools/x.js)']}", "gyp/b.gypi": "{'action': ['python', 'gyp/y.py']}"})
         self.assertEqual([got[path] for path in ("binding.gyp", "gyp/b.gypi", "tools/x.js", "gyp/y.py", "src/a.cc")], ["install"] * 4 + ["data"])
         with mock.patch.object(reader, "BUILD_MAX", 15), self.assertRaisesRegex(reader.ReaderError, "characters"):
             self.npm({"name": "n"}, **{"binding.gyp": "x" * 10, "a.gypi": "x" * 10})
