@@ -187,6 +187,18 @@ class Parse(unittest.TestCase):
         self.assertTrue(any("safety_stops: 1" in n for n in out.notices))
         self.assertIsNone(out.answer)
 
+    def test_a_stop_is_known_whatever_the_status(self):   # D-250
+        notice = {"type": "system", "subtype": "informational", "content": "stopped by our Safeguards"}
+        fallback = {"type": "system", "subtype": "model_refusal_fallback"}
+        for given, want in (([notice, result_event()], True), ([fallback, result_event()], True), ([notice], True),
+                            ([fallback, result_event(is_error=True)], True), ([result_event()], False), ([], False),
+                            ([dict(notice, content="a new version is there"), result_event()], False),
+                            ([dict(notice, type="user"), result_event()], False)):
+            with self.subTest(given=given):
+                self.assertEqual(invoke.parse(json.dumps(given), MODEL).stopped, want)
+                self.assertEqual(invoke._failed(json.dumps(given), MODEL, "timed out").stopped, want)
+        self.assertFalse(invoke.parse("no JSON", MODEL).stopped)
+
     def test_safety_stops_zero_stays_ok(self):
         out = invoke.parse(event_array(result_event(safety_stops=0)), MODEL)
         self.assertEqual(out.status, invoke.OK)

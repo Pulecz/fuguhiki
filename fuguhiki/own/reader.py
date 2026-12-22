@@ -861,14 +861,6 @@ def quoted(finding, tree):
     return enough and evidence.translate(SPACE) in text.translate(SPACE)
 
 
-def stopped(events):
-    """D-193: the call's events hold a safeguard notice or a refusal fallback."""
-    return any(isinstance(e, dict) and e.get("type") == "system" and (
-        e.get("subtype") == "model_refusal_fallback"
-        or e.get("subtype") == "informational" and "safeguard" in str(e.get("content", "")).lower())
-        for e in events)
-
-
 def _events(raw_path):
     try:
         events = json.loads(pathlib.Path(raw_path).read_text(encoding="utf-8"))
@@ -905,7 +897,7 @@ def judge(outcome, events, fetched):
     answer = outcome.answer if outcome.status == invoke.OK and isinstance(outcome.answer, dict) else {}
     findings = [f for f in answer.get("findings") or [] if isinstance(f, dict) and quoted(f, tree)]
     verdict = answer.get("verdict") if answer else outcome.status
-    stop = stopped(events)
+    stop = outcome.stopped
     note = {}
     if stop:
         results = [e for e in events if isinstance(e, dict) and e.get("type") == "result"]
@@ -934,13 +926,11 @@ def read_one(pkg, fetched, model, raw_path, claude="claude", timeout=TIMEOUT, wr
     outcome = review.confined(invoke.run(
         prompt(pkg, fetched), model, SYSTEM, SCHEMA, timeout, claude=claude, tools=review.TOOLS,
         wrap=lambda command: wrap(fetched.tree, command), raw_path=raw_path))
-    events = []
     try:
-        events = _events(raw_path)
-        return judge(outcome, events, fetched)
+        return judge(outcome, _events(raw_path), fetched)
     except Exception as exc:   # any error at all
         answer = outcome.answer if isinstance(outcome.answer, dict) else {}
-        verdict, stop = answer.get("verdict", invoke.ERROR), stopped(events)
+        verdict, stop = answer.get("verdict", invoke.ERROR), outcome.stopped   # known before anything here ran (D-250)
         return Reading(invoke.ERROR, str(verdict), stop, stop or verdict in FLAGGING, [], {}, outcome,
                        [f"the answer cannot be judged: {type(exc).__name__}"])
 
