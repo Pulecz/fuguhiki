@@ -193,6 +193,7 @@ class Parse(unittest.TestCase):
         for given, want in (([notice, result_event()], True), ([fallback, result_event()], True), ([notice], True),
                             ([fallback, result_event(is_error=True)], True), ([result_event()], False), ([], False),
                             ([dict(notice, content="a new version is there"), result_event()], False),
+                            ([result_event(safety_stops=1)], True), ([result_event(safety_stops=2, is_error=True)], True),
                             ([dict(notice, type="user"), result_event()], False)):
             with self.subTest(given=given):
                 self.assertEqual(invoke.parse(json.dumps(given), MODEL).stopped, want)

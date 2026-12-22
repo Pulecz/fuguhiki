@@ -41,7 +41,7 @@ from fuguhiki.terminal import shown
 
 REGISTRIES = (fast.NPM, fast.PYPI)   # what S19 measured; a crate or a Go module is named as not read (D-195)
 ARCHIVE_MAX = 20 * 1024 * 1024       # D-192
-METADATA_MAX = 64 * 1024 * 1024      # an npm packument carries every version's manifest
+METADATA_MAX = fast.ANSWER_MAX
 MEMBERS_MAX = 5000
 UNPACKED_MAX = 100 * 1024 * 1024
 HOSTS = ("registry.npmjs.org", "pypi.org", "files.pythonhosted.org")   # nothing else is fetched (D-233)
@@ -50,7 +50,8 @@ LIST_CHARS = 40_000                   # and their length together: a path may ha
 FACT_CHARS = 1000                     # of each thing the registry says of a package: a description has no limit of its own
 URL_MAX = 2000                        # longer than any of a registry's; a server may drop a longer one without an answer
 TIMEOUT = 900
-NET_TIMEOUT = 60
+NET_TIMEOUT = 60      # seconds for one read of the socket; ANSWER_SECONDS for an answer as a whole (D-252)
+ANSWER_SECONDS = 300
 QUOTE_MIN = 8                         # an evidence line shorter than this proves nothing
 AGENT = f"fuguhiki/{__version__} (added-package reader)"
 VERDICTS = ("MALICIOUS", "SUSPICIOUS", "BENIGN", "INCONCLUSIVE")
@@ -265,18 +266,17 @@ def get(url, limit):
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
     try:
         with urllib.request.build_opener(_SameHosts).open(request, timeout=NET_TIMEOUT) as response:
-            data = response.read(limit + 1)
+            return fast.read_body(response, limit, ANSWER_SECONDS)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
         raise ReaderError(f"{host}: HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError) as exc:
         raise NoAnswer(f"{host}: no answer ({type(exc).__name__})") from None
+    except fast.TooLarge as exc:
+        raise ReaderError(f"{host}: {exc} (D-192)") from None
     except (http.client.HTTPException, ValueError) as exc:   # a URL no request can hold, or half an answer
         raise ReaderError(f"{host}: cannot be asked for it ({type(exc).__name__})") from None
-    if len(data) > limit:
-        raise ReaderError(f"{host}: more than {limit:,} bytes (D-192)")
-    return data
 
 
 def _json(url):

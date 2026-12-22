@@ -8,6 +8,7 @@ import base64
 import contextlib
 import datetime
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 import zipfile
@@ -951,6 +953,73 @@ class Pass(unittest.TestCase):
         subprocess.run(["git", "-C", str(tree), "add", "sub/conf.py"], check=True, capture_output=True,
                        env={**gitrange.git_env(), "GIT_INDEX_FILE": str(index)})
         self.assertEqual(hook(index), 1)
+
+
+class Answers(unittest.TestCase):
+    """D-252: what a registry answers has a limit in bytes and one in time, and counts only when it is whole."""
+
+    def serve(self, body, says=None, chunked=False):
+        class Here(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header(*(("Transfer-Encoding", "chunked") if chunked else ("Content-Length", str(says or len(body)))))
+                self.end_headers()
+                with contextlib.suppress(OSError):   # the reader may have gone
+                    self.wfile.write(b"%x\r\n%b\r\n" % (len(body), body) + (b"" if says else b"0\r\n\r\n") if chunked else body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Here)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/x"
+
+    def test_whole_too_large_and_cut_short(self):
+        body = json.dumps({"a": "b" * 3_000_000}).encode()
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                url = self.serve(body, chunked=chunked)
+                self.assertEqual(fast.fetch(url), (200, json.loads(body)))
+                self.assertEqual(fast._get(url), body)
+                with mock.patch.object(fast, "ANSWER_MAX", len(body)):
+                    self.assertEqual(fast._get(url), body)
+                with mock.patch.object(fast, "ANSWER_MAX", len(body) - 1):
+                    for call in (fast.fetch, fast._get):
+                        with self.assertRaisesRegex(fast.FastError, "more than 3,000,008 bytes"):
+                            call(url)
+                url = self.serve(b"[1]", says=9, chunked=chunked)
+                for call in (fast.fetch, fast._get):
+                    with self.assertRaisesRegex(fast.FastError, "no answer .*IncompleteRead"):
+                        call(url)
+
+    def test_an_answer_in_drops_ends_on_time(self):
+        class Drops:
+            length, asked = None, 0
+
+            def read1(self, n):
+                self.asked += 1
+                return b" " if self.asked < 1000 else b""
+
+            def read(self, n=-1):
+                raise AssertionError("waits until it has all of it")
+        ticks = iter(range(0, 100_000, 3))
+        drops = Drops()
+        with mock.patch.object(fast.time, "monotonic", lambda: next(ticks)), \
+                self.assertRaisesRegex(TimeoutError, "not whole after 120 s"):
+            fast.read_body(drops, 5000, 120)
+        self.assertEqual(drops.asked, 41)
+
+    def test_every_download_has_the_limits(self):
+        for file in (pathlib.Path(fast.__file__).parent.parent).rglob("*.py"):
+            text = file.read_text()
+            self.assertEqual(text.count("as response:"), text.count(" read_body(response, ") + text.count(".read_body(response, ")
+                             - text.count("def read_body("), file.name)
+            self.assertNotIn("response.read(", text, file.name)
 
 
 class GoSum(unittest.TestCase):

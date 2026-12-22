@@ -54,7 +54,9 @@ from fuguhiki import __version__, cleanup, gitrange
 from fuguhiki.own import floor
 
 MIN_AGE_DAYS = 14
-TIMEOUT = 5
+TIMEOUT = 5   # seconds for one read of the socket; ANSWER_SECONDS for an answer as a whole
+ANSWER_SECONDS = 120
+ANSWER_MAX = 64 * 1024 * 1024   # bytes; an npm packument carries every version's manifest
 CRATES_GAP = 1.0   # seconds between crates.io calls: its crawler policy (D-127)
 CAP = 20   # uncached lookups a commit may make; more needs `own fast --slow` once (D-127)
 AGENT = f"fuguhiki/{__version__} (commit fast pass)"
@@ -298,6 +300,26 @@ def shell(top, env, paths, scratch):
 
 # --- packages ------------------------------------------------------------------------------------------------------
 
+def read_body(response, limit, seconds):
+    """An answer's body, whole: more than `limit` bytes raise TooLarge, more than `seconds` a TimeoutError, and an answer
+    that ends early an IncompleteRead (D-252). The timeout of urllib is for one read of the socket, so an answer that
+    comes in drops would hold a commit for as long as it likes; `read1` reads the socket once and gives the clock a look."""
+    end, body = time.monotonic() + seconds, bytearray()   # one object, however small the drops are (D-248)
+    while part := response.read1(1 << 20):
+        body += part
+        if len(body) > limit:
+            raise TooLarge(f"more than {limit:,} bytes")
+        if time.monotonic() > end:
+            raise TimeoutError(f"not whole after {seconds} s")
+    if response.length:   # what Content-Length promised and did not come
+        raise http.client.IncompleteRead(bytes(body), response.length)
+    return bytes(body)
+
+
+class TooLarge(ValueError):
+    """A registry's answer over its limit."""
+
+
 def fetch(url):
     """One registry GET (D-125): (status, parsed JSON or None); Go's hosts answer text, returned as text (D-168). A 404
     is an answer (from Go's hosts a 410 too); no answer raises FastError."""
@@ -306,7 +328,7 @@ def fetch(url):
                                                    "Accept": "text/plain" if go else "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            body = response.read()
+            body = read_body(response, ANSWER_MAX, ANSWER_SECONDS)
             return response.status, body.decode("utf-8", "replace") if go else json.loads(body)
     except urllib.error.HTTPError as exc:
         if exc.code == 404 or go and exc.code == 410:
@@ -1099,8 +1121,8 @@ def _get(url):
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
-            return response.read()
-    except (urllib.error.URLError, OSError) as exc:
+            return read_body(response, ANSWER_MAX, 300)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TooLarge) as exc:
         raise FastError(f"{url}: no answer ({exc})") from None
 
 

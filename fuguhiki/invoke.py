@@ -65,7 +65,7 @@ class Outcome:
     tool_calls: list = dataclasses.field(default_factory=list)   # [name, path or pattern] per tool use, in order
     lines_read: dict = dataclasses.field(default_factory=dict)   # {path: {number: text} of the lines the Read tool returned} (D-231, D-245)
     paths_read: list = dataclasses.field(default_factory=list)   # what Read, Grep and Glob returned something of (D-234)
-    stopped: bool = False   # the output holds a safeguard notice or a refusal fallback, whatever `status` is (D-193, D-250)
+    stopped: bool = False   # the output tells of a stop by the safeguards, whatever `status` is (D-193, D-250, D-251)
     withheld: int = 0   # findings in a safeguard-stopped call's output: counted, never stored (T-121, D-037)
 
 
@@ -195,8 +195,8 @@ def _safeguard_notices(events):
 
 
 def _stopped(events):
-    """D-193: the call's events hold a safeguard notice or a refusal fallback."""
-    return any(e.get("type") == "system" and (
+    """D-193: the call's events hold a safeguard notice or a refusal fallback, or its result counts a stop (D-251)."""
+    return any(e.get("type") == "result" and bool(e.get("safety_stops")) or e.get("type") == "system" and (
         e.get("subtype") == "model_refusal_fallback"
         or e.get("subtype") == "informational" and "safeguard" in str(e.get("content", "")).lower())
         for e in events)

@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0017 | 2026-12-22 | Limits for every download, and a stop that is only counted | this commit | D-251, D-252 |
 | 0016 | 2026-12-22 | A stop is worked out once | this commit | D-250 |
 | 0015 | 2026-12-22 | An error takes no alarm back | this commit | D-249 |
 | 0014 | 2026-12-22 | No object for each word of a file | this commit | D-248 |

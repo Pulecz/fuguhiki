@@ -1116,6 +1116,23 @@ class Odd(Base):
                     self.assertEqual((fetched, why.split(":")[0]), (None, "the registry gives no usable answer for it"))
                 self.assertEqual(list(self.tmp.glob("pkg-*")), [])
 
+    def test_an_answer_of_the_registry_has_a_limit(self):   # D-192, D-252
+        class Answer(io.BytesIO):
+            length = 0
+        for body, limit, over in ((b"x" * 20, 20, False), (b"x" * 21, 20, True)):
+            opener = mock.Mock()
+            opener.open.return_value = Answer(body)
+            with self.subTest(over=over), mock.patch.object(reader.urllib.request, "build_opener", lambda *a: opener):
+                if over:
+                    with self.assertRaisesRegex(reader.ReaderError, r"registry.npmjs.org: more than 20 bytes \(D-192\)"):
+                        reader.get("https://registry.npmjs.org/x", limit)
+                else:
+                    self.assertEqual(reader.get("https://registry.npmjs.org/x", limit), body)
+        opener.open.return_value = Answer(b"x")
+        with mock.patch.object(reader.urllib.request, "build_opener", lambda *a: opener), \
+                mock.patch.object(reader, "ANSWER_SECONDS", -1), self.assertRaisesRegex(reader.NoAnswer, "TimeoutError"):
+            reader.get("https://registry.npmjs.org/x", 20)
+
     def test_a_package_decides_not_how_long_the_request_is(self):   # D-241
         with mock.patch.object(reader.urllib.request, "build_opener", mock.Mock(side_effect=AssertionError("asked"))):
             fetched, why = reader.fetch(dataclasses.replace(Fetch.PKG, name="n" * 5000), self.tmp)

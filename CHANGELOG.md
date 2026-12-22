@@ -57,6 +57,8 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
   - An answer for which the model read no text at all is not a reading, and an empty file is no text (T-160, D-247, journal
     0197). The line counts the unread files with names that often run first, such as `package.json` and `setup.py`.
   - Checking an answer against a package's largest file takes 0.3 GB of memory and not 2 GB (T-161, D-248, journal 0198).
+- An answer of a package registry is read up to 64 MB and for at most 120 s in the commit's pass, 300 s elsewhere. More
+  than that, or an answer cut short, is an error and not a wait without end (T-164, D-252, journal 0201).
 - `fuguhiki` stops with exit code 2 when the locale's encoding is not UTF-8; `PYTHONUTF8=1` is the way out (D-247). Before, an
   answer with a foreign character could end the run.
 - A file counts as read only when each of its lines came back as the file has it; a long line that the Read tool cuts
