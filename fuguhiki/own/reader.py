@@ -763,8 +763,10 @@ def _fetch_into(tree, meta, pinned):
             held.setdefault(digest, []).append((part, path))
             written.append((posixpath.join(part, path), n))
     parts = tuple(a["part"] for a in meta["archives"] if a["part"])
-    return Fetched(meta["archives"][0]["url"], size, meta["facts"], tree, written, refused, parts, meta["others"],
-                   "integrity" in meta["archives"][0]), "read"
+    fetched = Fetched(meta["archives"][0]["url"], size, meta["facts"], tree, written, refused, parts, meta["others"],
+                      "integrity" in meta["archives"][0])
+    fetched.given   # looks at every file, here where an error is this package's alone (D-240, D-249)
+    return fetched, "read"
 
 
 # --- the call -------------------------------------------------------------------------------------------------------
@@ -855,8 +857,8 @@ def quoted(finding, tree):
     text, evidence = as_text(target), str(finding.get("evidence") or "").replace("\0", "\ufffd")
     if any(len(line.strip()) >= QUOTE_MIN and line.strip() in text for line in re.split("[\r\n]", evidence)):
         return True
-    evidence = evidence.translate(SPACE)
-    return len(evidence) >= QUOTE_MIN and evidence in text.translate(SPACE)
+    enough = len(" ".join(evidence.split())) >= QUOTE_MIN   # with one space between the words, as D-247 counted them
+    return enough and evidence.translate(SPACE) in text.translate(SPACE)
 
 
 def stopped(events):
@@ -927,14 +929,18 @@ def judge(outcome, events, fetched):
 def read_one(pkg, fetched, model, raw_path, claude="claude", timeout=TIMEOUT, wrap=review._sandboxed):
     """One sandboxed call over the unpacked package (D-103's sandbox, read-only tools), judged. `wrap` is the
     sandbox; a test passes one that leaves the command as it is. An error nobody planned for while the answer is judged is
-    this package's alone, never the end of the run (D-240, D-248)."""
+    this package's alone, never the end of the run (D-240, D-248), and it takes no alarm back: a stop stays a flag, and so
+    does a MALICIOUS or SUSPICIOUS whose evidence could not be checked (D-249)."""
     outcome = review.confined(invoke.run(
         prompt(pkg, fetched), model, SYSTEM, SCHEMA, timeout, claude=claude, tools=review.TOOLS,
         wrap=lambda command: wrap(fetched.tree, command), raw_path=raw_path))
+    events = _events(raw_path)
     try:
-        return judge(outcome, _events(raw_path), fetched)
+        return judge(outcome, events, fetched)
     except Exception as exc:   # any error at all
-        return Reading(invoke.ERROR, invoke.ERROR, False, False, [], {}, outcome,
+        answer = outcome.answer if isinstance(outcome.answer, dict) else {}
+        verdict, stop = answer.get("verdict", invoke.ERROR), stopped(events)
+        return Reading(invoke.ERROR, str(verdict), stop, stop or verdict in FLAGGING, [], {}, outcome,
                        [f"the answer cannot be judged: {type(exc).__name__}"])
 
 
@@ -950,7 +956,8 @@ def to_finding(pkg, reading, model):
                        "evidence": str(first.get("evidence") or "")[:2000],
                        "chain": str(first.get("chain") or "")[:2000],
                        "explanation": ("the reviewing model's safeguards stopped on this package (D-193)"
-                                       if reading.stop else f"{reading.verdict} with quoted evidence")}}
+                                       if reading.stop else f"{reading.verdict} with quoted evidence" if reading.findings
+                                       else f"{reading.verdict}, and its evidence could not be checked (D-249)")}}
 
 
 # --- a run: the range's added packages, each fetched, read, recorded and logged ------------------------------------

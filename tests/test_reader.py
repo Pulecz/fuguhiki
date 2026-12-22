@@ -438,7 +438,7 @@ class Judge(Base):
     def test_the_layout_of_the_code_keeps_no_finding_out(self):   # D-247
         for code, evidence, found in (
                 (b"ev\0il(process.env)\n", "ev\ufffdil(process.env)", True), (b"ev\0il(process.env)\n", "ev\0il(process.env)", True),
-                (b"a\n(\nb\n,\nc\n)\n;\nd\n", "a\n(\nb\n,\nc\n)\n;\nd", True), (b"a\n(\nb\n", "a ( b", False), (b"ev il(\xc2\xa0env )", "evil(env)", True), (b"a\n(\nb\n,\nc\n", "a\n(\nx\n,\nc\n", False),
+                (b"a\n(\nb\n,\nc\n)\n;\nd\n", "a\n(\nb\n,\nc\n)", True), (b"a\n(\nb\n", "a ( b", False), (b"ev il(\xc2\xa0env )", "evil(env)", True), (b"a\n(\nb\n,\nc\n", "a\n(\nx\n,\nc\n", False),
                 (b"evil\x0c(\x0cenv\x0c)", "evil\x0c(\x0cenv\x0c)", True), ("evil\u2028(env)".encode(), "evil\u2028(env)", True),
                 (b"x\r\nevil(env)\r\n", "x\r\nevil(env)", True), (b"evil(\xe9nv)", "evil(\ufffdnv)", True), (b"other code\n", "evil(env)", False),
                 (b"other code\n", "\n \n", False), (b"x()\nevil(env)\n", "an invented line\n  evil(env)", True),
@@ -628,6 +628,37 @@ class Command(Base):
         self.assertIn("1 package(s), 0 flagged, 1 not read", out)
         self.assertEqual(self.st.reviews("demo", log=reader.LOG)[-1]["reasons"], ["the answer cannot be judged: MemoryError"])
         self.assertEqual(self.packages(events(answer("BENIGN")))[0], 0)   # and it is read again
+
+    def test_an_error_in_a_file_is_one_package(self):   # D-249
+        with mock.patch.object(reader, "nearly_text", side_effect=MemoryError), \
+                mock.patch.object(sys.modules[__name__], "npm_package", functools.partial(npm_package, [("package/x.so", "file", "\0")])):
+            rc, out, _ = self.packages("unused")
+        self.assertEqual(rc, 1)
+        self.assertIn("1 package(s), 0 flagged, 1 not read", out)
+        self.assertEqual(self.st.reviews("demo", log=reader.LOG)[-1]["why"], "its data has a shape that cannot be read: MemoryError")
+
+    def test_an_error_over_an_answer_of_another_shape(self):   # D-249
+        for given in ([], "MALICIOUS", None, {}):
+            with self.subTest(given=given), mock.patch.object(reader, "judge", side_effect=ValueError), \
+                    mock.patch.object(invoke, "run", return_value=invoke.Outcome(invoke.OK, answer=given)):
+                got = reader.read_one(Fetch.PKG, mock.Mock(refused=[], texts=[], binaries=[], nearly=[], given=True, facts={}, parts=()), "m", self.tmp / "none")
+                self.assertEqual((got.status, got.verdict, got.flagged, got.reasons), (invoke.ERROR, "ERROR", False, ["the answer cannot be judged: ValueError"]))
+
+    def test_an_error_takes_no_alarm_back(self):   # D-249
+        for output, stop, verdict, words in (
+                (events(answer("MALICIOUS", [QUOTED])), False, "MALICIOUS", "MALICIOUS, and its evidence could not be checked (D-249)"),
+                (events(answer("SUSPICIOUS")), False, "SUSPICIOUS", "SUSPICIOUS, and its evidence could not be checked (D-249)"),
+                (events(answer("BENIGN"), stop=True), True, "ERROR", "the reviewing model's safeguards stopped on this package (D-193)")):
+            with self.subTest(verdict=verdict), mock.patch.object(reader, "judge", side_effect=MemoryError):
+                (self.st.review_dir("demo") / reader.LOG).unlink(missing_ok=True)
+                (self.st.root / "findings" / "demo.jsonl").unlink(missing_ok=True)
+                rc, out, _ = self.packages(output)
+                self.assertEqual(rc, 1)
+                self.assertIn("1 package(s), 1 flagged, 0 not read", out)
+                row = self.st.reviews("demo", log=reader.LOG)[-1]
+                self.assertEqual((row["verdict"], row["stop"], row["flagged"]), (verdict, stop, True))
+                finding = next(f for f in self.st.findings("demo") if f["id"] == row["finding_id"])
+                self.assertEqual((finding["status"], finding["severity"], finding["detail"]["explanation"]), ("open", "HIGH", words))
 
     def test_other_files_of_the_version_show_in_the_exit_code(self):   # D-245
         fetch = reader.fetch

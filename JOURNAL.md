@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0015 | 2026-12-22 | An error takes no alarm back | this commit | D-249 |
 | 0014 | 2026-12-22 | No object for each word of a file | this commit | D-248 |
 | 0013 | 2026-12-22 | An empty file is no reading | this commit | D-247 |
 | 0012 | 2026-12-22 | The package reader says what it read, and text cannot attach a file | this commit | D-245, D-246 |
