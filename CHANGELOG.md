@@ -55,6 +55,11 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
   - `own review --packages` demands that every source file of a package without a fitting wheel is opened, and that
     what its build names is read whole. Such a package costs more tokens. The same holds for an npm package whose install
     script builds something.
+- The review of that found 6 more (T-156, D-244, journal 0195). What a user notices:
+  - `own review --packages` follows an npm install script only when it is one plain `node FILE`. After any other, or when the
+    script starts other programs, every file of the package must be opened. A large package of that kind, such as nx or
+    cypress, may end as not OK because the model did not open them all; the output says how many were left.
+  - What a `.pth` file or a `sitecustomize` loads at each start of Python must be opened too.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
   asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's

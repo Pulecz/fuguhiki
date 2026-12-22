@@ -157,12 +157,15 @@ class Fetched:
         them: counted, never a reason for NOT READ (D-242). Where a build runs, C sources and binary data too."""
         return [path for path, _ in self.written if path.endswith((".pyc", ".pyd", ".dll", ".exe"))
                 or self.built and _installed(path, self.parts) and not DOCUMENT.search(path) and not _may_run(self.tree / path, path)
-                or _head(self.tree / path) in (b"\x7fELF", b"\0asm", b"PK\3\4")]
+                or _machine(self.tree / path)]
 
 
-def _head(path):
+def _machine(path):
+    """Whether the first bytes are those of machine code or an archive: node and Python take no such file as source."""
     with open(path, "rb") as f:
-        return f.read(4)
+        head = f.read(4)
+    return head in (b"\x7fELF", b"\0asm", b"PK\3\4", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe") or head[:2] == b"\x1f\x8b" \
+        or head[:2] == b"MZ" and b"\0" in head
 
 
 def _installed(path, parts):
@@ -767,23 +770,32 @@ def _fetch_into(tree, meta, pinned):
 HOOKS = ("preinstall", "install", "postinstall")
 HOOKS_MAX = 10_000
 RUNNER = re.compile(r"npm|yarn|bun|npx|run-[sp]\b|--run\b")   # what runs the other scripts of a package.json; pnpm is one
-PLAIN = {"node", "cd", "echo", "exit", "true"}   # commands that build nothing by themselves
-NPM_LIKE = {"npm", "pnpm", "yarn"}   # neither do these, unless they install or run something else than a script
-NPM_MORE = {"install", "i", "ci", "add", "link", "rebuild", "exec", "x", "dlx", "explore"}
+# The one kind of install script that is followed (D-244): node runs a file of the package. After any other, each file is opened.
+PLAIN = re.compile(r"""\s*node\s+(?:([\w@./][\w@./-]*)(?:\s+[\w.-]+)*
+    |-e\s+"\s*(?:try\s*\{\s*)?require\('([\w@./-]+)'\)\s*;?\s*(?:\}\s*catch\s*(?:\(\w*\))?\s*\{\s*\})?\s*;?\s*")
+    \s*(?:\|\|\s*(?:exit\ 0|true)\s*)?""", re.X)
+STARTS = re.compile(r"child_process|spawn|execSync|execFile|execa|shelljs|\bzx\b|process\.binding|\b(?:Bun|Deno)\.")   # other programs
+ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,5})\}|([0-3]?[0-7]{1,2})|(\r?\n|.))|%([0-9a-fA-F]{2})")
 WORD = re.compile(r"[^\s\"'`;&|()<>=]+")   # of a shell command
 BUNDLED = re.compile(r"(?:node_modules/(?:@[^/]+/)?[^/]+/)+package\.json")   # npm runs a bundled package's hooks too
 NODE_TRIES = ("", ".js", ".json", ".node", ".cjs", ".mjs", "/package.json", "/index.js", "/index.json", "/index.node")
 
 
-def _manifest(tree, path="package.json"):
-    """A package.json as npm reads it: a leading byte order mark is dropped. One that is no table, or whose install
-    scripts are longer than any honest ones, is a ReaderError: taken as empty, it would hide what runs (D-236)."""
+def _table(tree, path):
+    """A package.json as npm reads it: a leading byte order mark is dropped. One that is no table is a ReaderError."""
     try:
         pkg = json.loads((tree / path).read_text(encoding="utf-8-sig", errors="replace"))
         if not isinstance(pkg, dict):
             raise ValueError("no table")
     except (OSError, ValueError, RecursionError) as exc:
         raise ReaderError(f"package.json cannot be read ({type(exc).__name__})") from None
+    return pkg
+
+
+def _manifest(tree, path="package.json"):
+    """(a package.json, the text of its install scripts). One that cannot be read, or whose scripts are longer than any
+    honest ones, is a ReaderError: taken as empty, it would hide what runs (D-236)."""
+    pkg = _table(tree, path)
     scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
     hooks = "\n".join(str(scripts.get(k, "")) for k in HOOKS)   # `prepare` runs for a git source only
     others = scripts.keys() - set(HOOKS)
@@ -826,11 +838,13 @@ STARTUP = (".pth", ".start")   # read each time Python starts; .start since Pyth
 CUSTOMIZE = re.compile(r"(?:^|/)(?:site|user)customize(?:/__init__)?\.py$")   # so are these, from any folder a .pth file adds
 BUILDS = ("setup.py", "setup.cfg", "pyproject.toml", "hatch_build.py", "meson.build", "CMakeLists.txt", "Cargo.toml", "build.rs")
 UNSAID = ("__init__.py", "index.js", "index.cjs", "index.mjs", "meson.build", "CMakeLists.txt", "Cargo.toml", "build.rs")   # found by their folder
-LOADS = re.compile(r"^.*(?:import|backend|run_path|exec|attr|cmdclass).*$", re.M)
+UNSAID_NODE = (*UNSAID, "package.json")
+LOADS = re.compile(r"^.*(?:import|backend|run_path|run_module|exec|attr|cmdclass).*$", re.M)
 COMPILED = re.compile(r"\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|f|f90|s|asm|m|mm|cu)$", re.I)
 DOCUMENT = re.compile(r"\.(?:md|rst|txt|html?|css|svg|pot?|csv|pyi)$|(?:^|/)(?:licen[sc]e|copying|authors|readme|pkg-info|manifest\.in|py\.typed|\.git[^/]*)$", re.I)
 ASIDE = re.compile(r"(?:tests?|docs?|examples?|benchmarks?)/")
 BUILD_STEPS = 30
+WORK_MAX = 300_000   # names tried for what an install loads: a second or so
 BUILD_MAX = 2_000_000   # characters; their words are held in memory
 
 
@@ -845,10 +859,100 @@ def _words(text):
     return set(re.findall(r"\w+", text)) | set(re.findall(r"\w+", unicodedata.normalize("NFKC", text)))   # as Python does
 
 
-def _builds(hooks):
-    """Whether the text of install scripts starts anything that may run more files than it names (D-243)."""
-    commands = [words for part in re.split(r"[;&|\n]", hooks) if (words := WORD.findall(part))]
-    return any(first not in PLAIN | NPM_LIKE or first in NPM_LIKE and NPM_MORE & set(rest) for first, *rest in commands)
+def _main(tree, path, tables):
+    """The parsed package.json at `path`, {} when it cannot be read; each is parsed once."""
+    if path not in tables:
+        tables[path] = {}
+        with contextlib.suppress(ReaderError):
+            tables[path] = _table(tree, path)
+    return tables[path]
+
+
+def _node_loads(tree, sizes, tables, entry):
+    """Every file node may run for `entry`: those of `_node_files`, and what the package.json of a folder names."""
+    found, folder = _node_files(entry, sizes), posixpath.normpath(entry)
+    if posixpath.normpath(folder + "/package.json") in sizes:
+        name = _main(tree, posixpath.normpath(folder + "/package.json"), tables).get("main")
+        if isinstance(name, str):
+            found += _node_files(posixpath.join(folder, name), sizes)
+    return found
+
+
+def _plainly(text):
+    """JavaScript text with the escapes of its strings, and those of a URL, replaced: `"\\x2e/y"` and `"./%79"` are ./y."""
+    def char(found):
+        *hexes, octal, same, percent = found.groups()
+        code = next(filter(None, [*hexes, percent]), None)
+        return chr(int(code, 16)) if code else chr(int(octal, 8)) if octal else same.strip("\r\n")
+    return ESCAPE.sub(char, text)
+
+
+def _spoken(text):
+    """Every string a JavaScript file may hold, found without reading it as JavaScript: what stands between two quotes or
+    line ends, whichever they are, since an apostrophe in a comment would shift each pair after it."""
+    return set(re.split(r"[\"'`\n]", text)) - {""}
+
+
+def _index(sizes):
+    """({path: its parts}, {the last part of a path, or its stem: paths}, folder names, parsed manifests) of an npm package."""
+    split, tails = {path: path.split("/") for path in sizes}, {}
+    for path, its in split.items():
+        for tail in {its[-1], posixpath.splitext(its[-1])[0], *(its[-2:-1] if its[-1] in UNSAID_NODE else [])}:
+            tails.setdefault(tail, []).append(path)
+    return split, tails, {part for its in split.values() for part in its[:-1]}, {}
+
+
+def _named_by_parts(split, parts, above, tails):
+    """The files whose path, seen from one of the folders `above`, is made of `parts` alone: `join(__dirname, "lib", "x")`."""
+    for name in {name for part in parts for name in tails.get(part, ())}:
+        its = split[name]
+        folders = its[:-1] if its[-1] in UNSAID_NODE else [*its[:-1], posixpath.splitext(its[-1])[0]]
+        for folder in above:
+            rest = folders[len(folder):]
+            if its[:len(folder)] == folder and rest and all(part in parts for part in rest[:-1]) and (
+                    rest[-1] in parts or its[-1] in parts):
+                yield name
+                break
+
+
+def _node_reach(tree, sizes, index, new):
+    """(what the files `new` load as an install script runs them, directly or not; whether they may run more than that).
+    A string names a file when node resolves it from the folder of the file, from one above it or from a node_modules
+    there, or when all parts of the file's path are strings (D-244). Past a limit the answer is every file."""
+    split, tails, folders, tables = index
+    reached, left, more, room, work = set(new), list(new), False, BUILD_MAX, 0
+    while left:
+        path = left.pop()
+        if _machine(tree / path):
+            continue
+        above = [split[path][:n] for n in range(len(split[path]))]
+        room -= sizes[path]
+        if room < 0:
+            return set(sizes), True
+        text = (tree / path).read_text(encoding="utf-8", errors="replace")
+        text += "\n" + _plainly(text)
+        more = more or bool(STARTS.search(text))
+        words = _spoken(text)
+        words |= {re.split(r"[?#]", word)[0] for word in words if "?" in word or "#" in word[1:]}   # `import "./y.js?1"`
+        own = next((name for folder in reversed(above) if (name := "/".join([*folder, "package.json"])) in sizes), None)
+        if own and own != path:   # `#x` and the package's own name are looked up there
+            pkg = _main(tree, own, tables)
+            if any(word[:1] == "#" and word[1:2] != "!" or (word + "/").startswith(f"{pkg.get('name')}/") for word in words):
+                reached.add(own)
+                words |= {posixpath.join(posixpath.dirname(own), name)
+                          for name in _strings([pkg.get("main"), pkg.get("imports"), pkg.get("exports")])}
+        work += len(words) // 8
+        words = {word for word in words if (tail := word.rstrip("/").rpartition("/")[2]) in tails or tail in folders or tail in (".", "..")}
+        parts = {part for word in words for part in word.split("/")}
+        work += len(above) * (len(words) + sum(len(tails.get(part, ())) for part in parts))
+        if work > WORK_MAX:
+            return set(sizes), True
+        found = {name for word in words for folder in above for place in ([], ["node_modules"])
+                 for name in _node_loads(tree, sizes, tables, "/".join([*folder, *place, word]))}
+        found.update(_named_by_parts(split, parts, above, tails))
+        left += found - reached
+        reached |= found
+    return reached, more
 
 
 def _path_words(inner):
@@ -857,27 +961,30 @@ def _path_words(inner):
     return (_words(folder) | (set() if base in UNSAID else _words(posixpath.splitext(base)[0]))) - {"src", "node_modules"}
 
 
-def _follow(tree, sizes, stage, code, new):
-    """Give `install` to each file of `code`, {path: its words}, that the files `new` name, then to what those name. A file
-    counts as named when each part of its path is a word in the text: `tools.cmd.B`, `from tools import cmd` and a
-    `backend-path` all name tools/cmd.py, and nothing here has to read them as Python or a build tool would. The
-    `__init__` of a package needs a line that loads it: every build names its own package."""
-    words, loaded = set(), set()
+def _follow(tree, sizes, code, new, built=True):
+    """The files `new` and each file of `code`, {path: its words}, that they name, then what those name. A file counts as
+    named when each part of its path is a word in the text: `tools.cmd.B`, `from tools import cmd` and a `backend-path`
+    all name tools/cmd.py, and nothing here has to read them as Python or a build tool would. The `__init__` of a package
+    needs a line that loads it in a build, since every build names its own package."""
+    reached, words, loaded = set(new), set(), set()
     for _ in range(BUILD_STEPS):
         text = _named(tree, new, sizes)
         words |= _words(text)
         loaded |= _words(" ".join(LOADS.findall(text)))
-        new = [path for path, its in code.items() if its and stage.get(path) != "install"
-               and its <= (loaded if path.endswith("/__init__.py") else words)]
+        new = [path for path, its in code.items() if its and path not in reached
+               and its <= (loaded if built and path.endswith("/__init__.py") else words)]
         if not new:
-            return
-        stage.update(dict.fromkeys(new, "install"))
+            return reached
+        reached.update(new)
     raise ReaderError(f"a build of more than {BUILD_STEPS} steps (D-242)")
 
 
 def _may_run(path, inner, named=False):
-    """Whether a build could run the file: any text but what a compiler takes, and documents that no build names (D-243)."""
-    if posixpath.basename(inner) not in UNSAID and (COMPILED.search(inner) or not named and DOCUMENT.search(inner)):
+    """Whether an install could run the file: one that it names, whatever its ending and bytes; else any text but what a
+    compiler takes and documents (D-243, D-244). Machine code and archives are counted, not read."""
+    if named or _machine(path):
+        return not _machine(path)
+    if posixpath.basename(inner) not in UNSAID and (COMPILED.search(inner) or DOCUMENT.search(inner)):
         return False
     with open(path, "rb") as f:
         return inner.endswith(SOURCES) or b"\0" not in f.read(8192)
@@ -899,7 +1006,7 @@ def _python_first(tree, sizes, parts, built):
         first = next((folder for folder in above if folder in packages), None)
         if inner.endswith(".py") and not ASIDE.match(inner.removeprefix("src/")) and ".data/" not in inner and (
                 first is None or inner == first + "/__init__.py"):   # no `__init__` above it runs before it
-            stage[path] = "install" if CUSTOMIZE.search(inner) else "import"
+            stage[path] = "import"
 
     words = _words(_named(tree, [path for path in files if posixpath.basename(path) == "entry_points.txt"], sizes))
     for path, its in code.items():
@@ -907,15 +1014,22 @@ def _python_first(tree, sizes, parts, built):
             stage.setdefault(path, "command")
     startup = [path for path, inner in files.items() if "/" not in inner and inner.endswith(STARTUP)]
     words = _words(_named(tree, startup, sizes))
+    startup += [path for path, inner in files.items() if CUSTOMIZE.search(inner)]
     stage.update(dict.fromkeys(startup + [path for path, its in code.items() if its and its <= words], "install"))
+    try:   # what each start of Python loads, directly or not (D-244)
+        reached = _follow(tree, sizes, code, startup, built=False) if startup else set()
+    except ReaderError:   # too much to go through: any code of the archive
+        reached = set(code)
     new = [path for path, inner in files.items() if inner in BUILDS]
-    stage.update(dict.fromkeys(new, "install"))
-    if built:
-        _follow(tree, sizes, stage, code, new)
-        named = {word for path, at in stage.items() if at == "install"
-                 for word in re.findall(r"[\w.-]+", _named(tree, [path], {path: 0}))}   # `exec(open("notes.txt").read())`
+    stage.update(dict.fromkeys(_follow(tree, sizes, code, new) if built else new, "install"))
+    if built or startup:
+        named = {word for path in reached | {path for path, at in stage.items() if at == "install"}
+                 for text in [_named(tree, [path], sizes)]   # `exec(open("notes.txt").read())`
+                 for word in [*re.findall(r"[\w.-]+", text), *map(posixpath.basename, _spoken(text))]}
         for path, inner in files.items():
-            if path not in stage and _may_run(tree / path, inner, posixpath.basename(inner) in named):
+            if stage.get(path) != "install" and (path in reached or posixpath.basename(inner) in named and path not in stage
+                                                 or built and path not in stage) \
+                    and _may_run(tree / path, inner, path in reached or posixpath.basename(inner) in named):
                 stage[path] = "build"
     return stage
 
@@ -926,30 +1040,28 @@ def run_order(registry, tree, written, parts=(), built=False):
     sizes = dict(written)
     stage = {}
     if registry == fast.NPM:   # one without a package.json raises: node and node-gyp run its files all the same (D-238)
-        pkg, hooks = _manifest(tree)
-        stage = {path: "install" for path in sizes if path in hooks}
-        said, opened, named = [], set(), set()
+        pkg, _ = _manifest(tree)
+        opened, named, index = set(), set(), _index(sizes)
         for manifest in [path for path in sizes if path == "package.json" or BUNDLED.fullmatch(path)]:
             base = manifest.removesuffix("package.json")
             stage[manifest] = "install"
-            said.append(_manifest(tree, manifest)[1])
-            if base + "binding.gyp" in sizes or _builds(said[-1]):   # a build may run any file (D-243)
-                opened.update(path for path in sizes if path.startswith(base))
-            for word in WORD.findall(said[-1]):
-                stage.update(dict.fromkeys(_node_files(base + word, sizes), "install"))
-        gypped = [path.removesuffix("binding.gyp") for path in sizes if posixpath.basename(path) == "binding.gyp"
-                  and path.removesuffix("binding.gyp") + "package.json" in stage]
-        gyps = [path for path in sizes if path.endswith((".gyp", ".gypi")) and any(map(path.startswith, gypped))]
-        stage.update(dict.fromkeys(gyps, "install"))   # with a binding.gyp npm runs `node-gyp rebuild` though no script says so
-        words = _words("\n".join([*said, _named(tree, gyps, sizes)]))   # `cd lib && node x`, `<(module_root_dir)/x.js`
-        stage.update((path, "install") for path in sizes if path.endswith(SOURCES) and (its := _path_words(path)) and its <= words)
-        stage.update((path, "install") for path in sizes if _words(path) <= words and _may_run(tree / path, path, True))
-        for path in [path for path, at in stage.items() if at == "install" and posixpath.basename(path) != "package.json"]:
-            for word in set(WORD.findall(_named(tree, [path], sizes))):   # what it loads is opened; the model follows from there
-                named.update(_node_files(posixpath.join(posixpath.dirname(path), word), sizes))
-        for manifest in [path for path in named if path.endswith("/package.json")]:   # `require("./lib")` runs its `main`
-            with contextlib.suppress(ReaderError):
-                named.update(_node_files(posixpath.join(posixpath.dirname(manifest), str(_manifest(tree, manifest)[0].get("main"))), sizes))
+            said = _manifest(tree, manifest)[1]
+            if base + "binding.gyp" not in sizes and not said.strip():   # thousands of bundled packages run nothing
+                continue
+            under = [path for path in sizes if path.startswith(base)]
+            gyps = [path for path in sizes if path.endswith((".gyp", ".gypi"))] \
+                if base + "binding.gyp" in sizes else []   # with it npm runs `node-gyp rebuild` though no script says so
+            starts = {path for word in WORD.findall(said) for path in _node_loads(tree, sizes, index[3], base + word)}
+            words = _words(said + "\n" + _named(tree, gyps, sizes))   # `cd lib && node x`, `<(module_root_dir)/x.js`
+            hooks = _words(said)
+            starts.update(path for path in under if path.endswith(SOURCES) and (its := _path_words(path.removeprefix(base))) and its <= words
+                          or _words(path.removeprefix(base)) <= hooks)
+            stage.update(dict.fromkeys([*starts, *gyps], "install"))
+            reached, more = _node_reach(tree, sizes, index, [*starts, *gyps])
+            named |= reached
+            plain = [PLAIN.fullmatch(line) for line in said.split("\n") if line.strip()]
+            if more or gyps or not all(match and _node_loads(tree, sizes, index[3], base + (match[1] or match[2])) for match in plain):
+                opened = set(sizes)   # it may run any file, those above its folder too (D-243)
         stage.update((path, "build") for path in opened | named if path not in stage and _may_run(tree / path, path, path in named))
         entries = [pkg.get("main") or "index.js"]
         if not _node_files(entries[0], sizes):
@@ -957,8 +1069,10 @@ def run_order(registry, tree, written, parts=(), built=False):
         exports = pkg.get("exports")
         entries += [v for v in _strings(exports) if v.startswith("./")]   # a pattern names no file: `code`, as before
         entries += _strings([pkg.get("module"), pkg.get("browser")])   # what a bundler takes instead of `main`
+        way_in = False
         for entry in entries:
             for path in _node_files(entry, sizes):
+                way_in = True
                 stage.setdefault(path, "import")
                 if path.endswith("/package.json"):   # a directory with a package.json of its own names its `main`
                     with contextlib.suppress(ReaderError):
@@ -968,13 +1082,14 @@ def run_order(registry, tree, written, parts=(), built=False):
         bins = pkg.get("bin")
         for entry in bins.values() if isinstance(bins, dict) else [bins] if bins else []:
             for path in _node_files(_rooted(entry), sizes):
+                way_in = True
                 stage.setdefault(path, "command")
         folders = pkg.get("directories")
         if isinstance(folders, dict) and folders.get("bin"):   # each file in it is a command
             top = _rooted(folders["bin"])
             stage.update((path, "command") for path in sizes if path not in stage and (not top or path.startswith(top + "/")))
         code = [path for path in sizes if path.endswith(SOURCES) and not path.endswith((".d.ts", ".d.mts", ".d.cts"))]
-        if code and not {"import", "command"} & set(stage.values()):   # no way in: the project names a file itself
+        if code and not way_in and "command" not in stage.values():   # no way in: the project names a file itself
             top = min(path.count("/") for path in code)
             for path in code:
                 if path.count("/") == top:
@@ -985,7 +1100,7 @@ def run_order(registry, tree, written, parts=(), built=False):
         base = posixpath.basename(path)
         inner = BESIDE.sub("", path.split("/", 1)[1] if parts else path)
         if registry == fast.PYPI and (base in ("setup.py", "pyproject.toml", "setup.cfg") and "/" not in inner
-                                      or base.endswith(STARTUP) or CUSTOMIZE.search(inner)):
+                                      or base.endswith(STARTUP)):
             stage.setdefault(path, "install")
         elif registry == fast.PYPI and (base == "__init__.py" and inner.count("/") <= 2
                                         or inner.endswith(".py") and "/" not in inner):   # six is one file, six.py
