@@ -235,8 +235,16 @@ class NotShown(Base):
                               wrap=no_sandbox)
         self.assertEqual([(r["status"], r["not_shown"]) for r in rows], [("OK", 2)])
 
-    def test_missing_standard_fails_loudly(self):
-        with mock.patch.object(review, "STANDARD_REPO", self.tmp / "absent"), \
+    def test_no_standard_here_reviews_the_tooling_as_code(self):   # D-227: an installed copy, a stranger's machine
+        with mock.patch.object(review, "STANDARD_REPO", self.tmp / "absent"):
+            calls, _, _, unshown = review.plan_calls(self.repo, self.base, self.head, PROFILE, [])
+        self.assertEqual(unshown, ["LICENSE"])
+        self.assertIn("echo shipped", calls[0]["prompt"])
+        self.assertIn("standard.mk", calls[0]["files"])
+
+    def test_standard_that_is_no_repo_fails_loudly(self):
+        (self.tmp / "broken").mkdir()
+        with mock.patch.object(review, "STANDARD_REPO", self.tmp / "broken"), \
                 self.assertRaisesRegex(review.ReviewError, "llm_vibecoding_standard is not at"):
             review.plan_calls(self.repo, self.base, self.head, PROFILE, [])
 
@@ -487,7 +495,7 @@ class Judge(unittest.TestCase):
             self.assertEqual(status_, expected, scope)
 
     def test_reads_outside_counted(self):
-        out = self.outcome("CLEAN", reads=["/work/tree/a.py", "/home/reviewer/.ssh/id_ed25519", "a.py"])
+        out = self.outcome("CLEAN", reads=["/work/tree/a.py", sandbox.HOME + "/.ssh/id_ed25519", "a.py"])
         self.assertEqual(review.outside(out.tool_calls), 1)
 
 

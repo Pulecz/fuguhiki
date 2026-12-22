@@ -30,7 +30,9 @@ from fuguhiki import __version__, cleanup, gitrange, sandbox
 from fuguhiki.own import floor
 
 CARGO = "/usr/bin/cargo"
-MARKER = pathlib.Path(__file__).resolve().parents[3] / "bench_kit" / "tools" / "marker.py"
+# bench_kit beside a checkout of fuguhiki, or its package (D-227).
+BENCH_KITS = (pathlib.Path(__file__).resolve().parents[3] / "bench_kit", pathlib.Path("/usr/lib/bench_kit"))
+NO_BENCH_KIT = "no bench_kit here: nobody was asked whether a benchmark holds the machine"
 CHECK = "fuzz"
 TOOL = "cargo-fuzz"
 FETCH_TIMEOUT = 600
@@ -72,9 +74,20 @@ def targets_of(prof, wanted=()):
     return [t for t in prof.fuzz_targets if not wanted or t in wanted]
 
 
+def find_marker(places=BENCH_KITS):
+    """The marker of the first bench_kit there is, or None on a machine without one (D-227)."""
+    return next((place / "tools" / "marker.py" for place in places if place.is_dir()), None)
+
+
+MARKER = find_marker()
+
+
 def machine_free(marker=MARKER):
     """bench_kit's marker (its D-022): (exit code, last line). 0 means free; 3, 4 and 5 mean a timed run, a busy mark
-    or a bench plan holds the machine. A missing marker is an error: nothing can say the machine is free."""
+    or a bench plan holds the machine. No bench_kit at all (None) is free, and `own fuzz` says that nobody was asked
+    (D-227); a bench_kit without its marker is an error: nothing can say the machine is free."""
+    if marker is None:
+        return 0, NO_BENCH_KIT
     marker = pathlib.Path(marker)
     if not marker.is_file():
         raise FuzzError(f"no {marker}: cannot tell whether a benchmark holds the machine")

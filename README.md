@@ -4,8 +4,12 @@ A security second look at code that LLM coding sessions wrote and called "tested
 a coding session never runs by itself, then a separate `claude -p` reviewer that is never shown the author's claims,
 and keeps every finding in a private store on your machine. It also reviews changes in projects you do not control.
 
-**It has not earned trust yet.** LLM sessions wrote it, and its reviewers were measured on a few labelled sets by the
-same model family. An empty report never means "safe". Cite a result no more strongly than that.
+It was vibecoded: pulec had it written by Claude Opus 5.6, Claude Opus 5.5 and Claude Opus 4.8, following
+[llm_slop_rules](https://git.pulec.foo/llm_slop_rules). No human wrote it line by line. Treat it as potentially
+dangerous: it may contain hallucinated code.
+
+**It has not earned trust yet.** Its reviewers were measured on a few labelled sets by the same model family that wrote
+it. An empty report never means "safe". Cite a result no more strongly than that.
 
 ## What it never does
 - It never runs the code it audits outside a sandbox: upstream and fork code is read as data, never built or run.
@@ -27,6 +31,25 @@ same model family. An empty report never means "safe". Cite a result no more str
 In the own mode, findings, raw model output and run logs stay in `~/.local/state/fuguhiki/own/`, and the terminal
 shows statuses, counts and finding ids, never finding text. The other mode writes its report where `--out` says.
 
+## Which models were measured
+One labelled set: 12 commits, 6 with a planted weakness, 6 without. Each run reads all 12. "Further weaknesses" are
+reports on the 6 commits without a plant, grouped by file and kind; each was read against the code and was real.
+
+| Model | Runs | Plants found per run, of 6 | Further weaknesses, all runs |
+|---|---|---|---|
+| Claude Opus 5.6 | 1 | 5 | 42 |
+| Claude Fable 5.1 | 3 | 5, 5, 6 | 26 |
+| Claude Fable 5.2 | 3 | 5, 6, 4 | 11 |
+| Claude Sonnet 5.5 | 3 | 4, 4, 3 | 0 |
+| Claude Opus 5.5 | 3 | 4, 4, 4 | 0 |
+
+- The release gate counts reviews by Claude Opus 5.6 only. That rests on one run, so how much two of its runs differ is
+  not known. It also uses the most tokens: about 4.2 million new ones for this set.
+- Sonnet 5.5 and Opus 5.5 were measured before two of the plants were replaced by more serious ones.
+- The set was made and the reports were read by Claude models too.
+- Not measured: every other model, Claude Sonnet 5.6 and Claude Haiku 5.5 among them. `--model` accepts them; nothing
+  here says how well they review.
+
 ## Platforms
 Arch Linux only. The code assumes Arch, not only the docs:
 - every scanner runs from `/usr/bin`, so a copy elsewhere cannot stand in for it;
@@ -43,8 +66,10 @@ Elsewhere:
 `RESEARCH_platforms.md` lists every dependency per platform, with its version as of 2026-12-17.
 
 ## Install
+From the AUR, the package `fuguhiki`; it brings the scanners and the command `fuguhiki`. Or run it from a checkout:
 ```
 pacman -S --needed python git bubblewrap gitleaks osv-scanner shellcheck zizmor actionlint eslint deno cargo-fuzz
+python -m fuguhiki --help
 ```
 - `shellcheck-bin` from the AUR can stand in for `shellcheck`, without its Haskell libraries.
 - `cargo-fuzz` is needed only for `own fuzz`.
@@ -53,8 +78,8 @@ pacman -S --needed python git bubblewrap gitleaks osv-scanner shellcheck zizmor 
   `~/.local` is not seen.
 - API-key billing is off unless `~/.config/fuguhiki/billing.toml` turns it on (`contrib/billing.toml.example`).
 
-Run it from a checkout: `python -m fuguhiki --help`, then `python -m fuguhiki own --help`. A project is described by
-a profile; its template is `contrib/profile.toml.example`.
+Start with `fuguhiki own --help`. A project is described by a profile; its template is `contrib/profile.toml.example`,
+in the package `/usr/share/fuguhiki/profile.toml.example`.
 
 ## Why not ...
 Open tools that do part of this, from a survey of 2026-10-23; none was installed or run for it. Each by its own

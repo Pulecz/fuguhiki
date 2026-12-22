@@ -1,7 +1,7 @@
 """The gate and the stamp (T-033, D-113; D-059, D-065, public_release_standard:D-041).
 
 The gate says whether a project may be stamped at a pin: the last floor sweep is at the pin with every check run,
-every commit reachable from the pin is covered OK by the reviewer on the release model (D-150, D-171), and no finding
+every commit reachable from the pin is covered OK by the reviewer on the release model (D-171, D-228), and no finding
 is open at any severity. The stamp is a few `key = value` lines (counts and versions only, never a finding) closed by
 `mac`, an HMAC-SHA256 keyed by a secret in the private store, so only the owner's machine can make or check one. The
 project commits it alone as `.auditer-stamp`; `verify` reads it from the repo's git objects and holds it against the
@@ -22,7 +22,7 @@ FORMAT = 1
 FILE = ".auditer-stamp"
 AFTER = (FILE, ".release-check")   # all a commit after the stamped one may touch (D-113, public_release_standard:D-048)
 KEYS = ("format", "fuguhiki", "date", "project", "commit", "floor", "review", "fixed", "accepted", "open", "mac")
-RELEASE_MODEL = "claude-fable-5-1"   # the only reviewer whose runs the gate counts (D-150, D-171)
+RELEASE_MODEL = "claude-opus-5-6"   # the only reviewer whose runs the gate counts (D-171, D-228)
 
 
 class StampError(RuntimeError):
@@ -56,7 +56,7 @@ def gate(st, prof, pin):
     if missing:
         unmet.append(f"{len(missing)} of {len(commits)} commit(s) never reviewed: run `own review --whole --pin`")
     if other:
-        unmet.append(f"{len(other)} of {len(commits)} commit(s) not reviewed on {RELEASE_MODEL} (D-150): run "
+        unmet.append(f"{len(other)} of {len(commits)} commit(s) not reviewed on {RELEASE_MODEL} (D-228): run "
                      f"`own review --whole --pin --model {RELEASE_MODEL}`")
     if not_ok:
         unmet.append(f"{len(not_ok)} commit(s) whose latest review is not OK")

@@ -65,13 +65,14 @@ class Wrapper(unittest.TestCase):
         path.write_text(SCANNER.format(findings=findings))
         path.chmod(0o755)
 
-    def run_wrapper(self, pager_code, cwd=None):
+    def run_wrapper(self, pager_code, cwd=None, wrapper=WRAPPER, **extra):
         pager = self.tmp / "pager"
         pager.write_text(PAGER.format(shown=self.shown, code=pager_code))
         pager.chmod(0o755)
         env = {"HOME": str(self.tmp), "PATH": f"{self.bin}:{os.environ['PATH']}", "LANG": "C.UTF-8",
-               "AUR_VIEW_DB": str(self.db), "FUGUHIKI_PYTHON": sys.executable, "FUGUHIKI_AUR_NEXT_PAGER": str(pager)}
-        return subprocess.run([str(WRAPPER), str(self.view)], env=env, cwd=cwd or self.tmp, capture_output=True,
+               "AUR_VIEW_DB": str(self.db), "FUGUHIKI_PYTHON": sys.executable, "FUGUHIKI_AUR_NEXT_PAGER": str(pager),
+               **extra}
+        return subprocess.run([str(wrapper), str(self.view)], env=env, cwd=cwd or self.tmp, capture_output=True,
                               text=True, stdin=subprocess.DEVNULL, timeout=60)
 
     def test_findings_with_a_passing_pager_exit_0(self):
@@ -109,6 +110,16 @@ class Wrapper(unittest.TestCase):
         (planted / "json.py").write_text("raise SystemExit(98)\n")
         result = self.run_wrapper(0, cwd=planted)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_installed_copy_runs_the_installed_package(self):
+        # D-227: /usr/lib/fuguhiki holds the script alone; PYTHONPATH stands in for site-packages
+        self.scanner([FINDING])
+        installed = self.tmp / "usr" / "lib" / "fuguhiki" / "view-fuguhiki"
+        installed.parent.mkdir(parents=True)
+        shutil.copy2(WRAPPER, installed)
+        result = self.run_wrapper(0, wrapper=installed, PYTHONPATH=str(WRAPPER.parents[1]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("added critical 1", self.shown.read_text())
 
     def test_an_existing_summary_name_is_not_written_through(self):
         self.scanner([])

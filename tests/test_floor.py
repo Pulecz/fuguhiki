@@ -575,6 +575,23 @@ class UnbuiltLockfiles(Base):
         self.assertEqual(check.findings, [])        # spikes/web/package.json has no lockfile, but it is unbuilt
         self.assertEqual(check.record()["left_out"], ["spikes/host/Cargo.lock"])
 
+    def test_a_pyproject_with_nothing_to_lock_is_no_finding(self):   # D-227
+        none = '[project]\nname = "x"\ndynamic = ["version"]\ndependencies = []\n'
+        some = {"a dependency": '[project]\nname = "x"\ndependencies = ["requests"]\n',
+                "an extra": none + '[project.optional-dependencies]\nweb = ["flask"]\n',
+                "a group": none + '[dependency-groups]\ndev = ["pytest"]\n',
+                "left to the backend": '[project]\nname = "x"\ndynamic = ["dependencies"]\n',
+                "poetry's table": none + '[tool.poetry.dependencies]\nrequests = "*"\n',
+                "uv's old key": none + '[tool.uv]\ndev-dependencies = ["pytest"]\n',
+                "no project table": '[tool.ruff]\nline-length = 120\n', "broken": "[project\n"}
+        path = self.tmp / "pyproject.toml"
+        path.write_text(none + "[tool.ruff]\nline-length = 120\n")
+        self.assertEqual(floor.missing_lockfiles(self.tmp), [])
+        for name, text in some.items():
+            with self.subTest(name):
+                path.write_text(text)
+                self.assertEqual([f["file"] for f in floor.missing_lockfiles(self.tmp)], ["pyproject.toml"])
+
     def test_without_the_key_every_lockfile_is_scanned(self):
         self.tree()
         check, scanned = self.run_osv(())

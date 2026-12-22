@@ -144,6 +144,19 @@ class Targets(Base):
 
 
 class Marker(Base):
+    def test_no_bench_kit_at_all_is_free_and_said(self):   # D-227
+        self.assertIsNone(fuzz.find_marker([self.tmp / "absent"]))
+        self.assertEqual(fuzz.machine_free(None), (0, fuzz.NO_BENCH_KIT))
+
+    def test_the_first_bench_kit_there_is_answers(self):
+        places = [self.tmp / "absent", self.tmp / "bench_kit"]
+        self.assertEqual(fuzz.find_marker(places), self.marker_path)
+
+    def test_a_bench_kit_without_its_marker_is_an_error(self):
+        (self.tmp / "hollow").mkdir()
+        with self.assertRaisesRegex(fuzz.FuzzError, "cannot tell whether a benchmark"):
+            fuzz.machine_free(fuzz.find_marker([self.tmp / "hollow"]))
+
     def test_busy_at_the_start_runs_nothing(self):
         self.set_marker(4)
         fake = Fake()

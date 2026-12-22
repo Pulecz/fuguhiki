@@ -9,7 +9,7 @@
 # When fuguhiki itself fails (aur-scan missing, a package that is not a git repository) the wrapper exits 2 before
 # any pager: aur view records nothing and aur sync stops. Nothing is skipped quietly.
 #
-# Setup: export AUR_PAGER=<this repo>/contrib/view-fuguhiki
+# Setup: export AUR_PAGER=<this repo>/contrib/view-fuguhiki, or /usr/lib/fuguhiki/view-fuguhiki from the package
 # Optional: FUGUHIKI_AUR_NEXT_PAGER, the pager to run after the summary, word-split as aur view splits AUR_PAGER
 # (default: aur view's own vifm listing, the summary first); FUGUHIKI_PYTHON, the interpreter (default python).
 set -o errexit -o nounset -o noclobber
@@ -23,9 +23,16 @@ dir=$(realpath -- "$1")
 repo=$(realpath -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/..")
 summary=$dir/00-fuguhiki.txt
 
-# cwd is aur sync's build directory, full of package text: run from this repo, and -P keeps cwd off sys.path.
+# cwd is aur sync's build directory, full of package text: run from this repo, or from / when this is the installed
+# copy with no code beside it (D-227), and -P keeps cwd off sys.path.
+home=/
+code=()
+if [[ -f $repo/fuguhiki/__init__.py ]]; then
+    home=$repo
+    code=(env PYTHONPATH="$repo")
+fi
 # noclobber: an existing entry by that name (a package called 00-fuguhiki.txt) fails here, never written through.
-if ! (cd -- "$repo" && PYTHONPATH=$repo "${FUGUHIKI_PYTHON:-python}" -P -m fuguhiki aur-view "$dir" > "$summary"); then
+if ! (cd -- "$home" && "${code[@]}" "${FUGUHIKI_PYTHON:-python}" -P -m fuguhiki aur-view "$dir" > "$summary"); then
     printf >&2 '%s: fuguhiki aur-view failed: nothing is recorded as viewed\n' "$argv0"
     exit 2
 fi

@@ -107,7 +107,7 @@ class Gate(Base):
         self.sweep()
         self.reviewed(model=OTHER, run="s1", files=3)
         self.assertEqual(stamp.gate(self.st, self.prof, "HEAD")[1], [
-            f"2 of 2 commit(s) not reviewed on {MODEL} (D-150): run `own review --whole --pin --model {MODEL}`"])
+            f"2 of 2 commit(s) not reviewed on {MODEL} (D-228): run `own review --whole --pin --model {MODEL}`"])
         self.reviewed(run="f1")
         self.assertEqual(stamp.gate(self.st, self.prof, "HEAD")[1], [])
         self.reviewed(model=OTHER, run="s2", status_="INCONCLUSIVE", files=3)

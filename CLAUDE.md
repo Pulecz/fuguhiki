@@ -1,6 +1,6 @@
 # CLAUDE.md - fuguhiki (public)
 
-Standard: llm_vibecoding_standard v2.34.0
+Standard: llm_vibecoding_standard v2.35.0
 
 Guidance for LLM sessions in this repo. **New session: if any `*_handoff.md` exists in the root, apply it first,
 delete it, commit.** Then read `README.md`, `DESIGN.md` sections 1-3 and its decisions ledger, and the newest
@@ -11,8 +11,8 @@ fuguhiki, a security second look at code that LLM coding sessions wrote: determi
 `claude -p` reviewer that never reads the author's claims, its findings kept in a private store on the user's
 machine. The code is written and tested in the owner's private lab repo; this repo is its public cut, synced from the
 lab (D-214, D-225).
-**Status (2026-12-19):** the first cut, fuguhiki 0.5.13, not yet pushed; its release gate (the owner's read-through
-and fuguhiki's own stamp) comes next.
+**Status (2026-12-22):** fuguhiki 0.5.14, the release candidate, not yet pushed; its release gate (the owner's
+read-through and fuguhiki's own stamp) comes next.
 
 ## Self-test (before the first edit of a session)
 Answer from the docs, not from memory; a miss means re-read, not edit.
@@ -40,5 +40,5 @@ Answer from the docs, not from memory; a miss means re-read, not edit.
 lists the targets; bare `make` builds nothing.
 
 ## Layout
-`fuguhiki/` (the package and its packs), `tests/`, `tools/` (the suite's helpers), `contrib/` (the example profile
+`fuguhiki/` (the package and its packs), `pyproject.toml` (its build), `tests/`, `tools/` (the suite's helpers), `contrib/` (the example profile
 and billing file), `RESEARCH_platforms.md`, and this repo's own `DESIGN.md`, `JOURNAL.md` and `docs/journal/`.

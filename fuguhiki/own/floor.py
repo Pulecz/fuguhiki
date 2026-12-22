@@ -25,6 +25,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import tomllib
 
 from fuguhiki import cleanup, gitrange, sandbox
 
@@ -324,14 +325,33 @@ def parse_osv(data, tree):
     return out
 
 
+def declares_no_dependency(path):
+    """True when a pyproject.toml says outright that nothing is installed with it, so there is nothing to lock (D-227):
+    a [project] table with no dependency, extra or dependency group, none left to the build backend (`dynamic`), and no
+    [tool.*] table that lists any. Anything else, a file that does not parse included, is False: the finding stays."""
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return False
+    listed = [project.get("dependencies"), project.get("optional-dependencies"), data.get("dependency-groups")]
+    dynamic = {"dependencies", "optional-dependencies"} & set(project.get("dynamic") or [])
+    tools = [t for t in (data.get("tool") or {}).values() if isinstance(t, dict)]
+    return not any(listed) and not dynamic and not any("depend" in key or key == "group" for t in tools for key in t)
+
+
 def missing_lockfiles(tree, left_out=()):
     """D-071: a manifest with no lockfile beside it or in a parent directory (a workspace root) is a finding; one under
-    the profile's unbuilt lockfiles (`left_out`, D-224) is not."""
+    the profile's unbuilt lockfiles (`left_out`, D-224) is not, nor a pyproject.toml with nothing to lock (D-227)."""
     out = []
     for rel in _files(tree, lambda p: os.path.basename(p) in MANIFESTS and not VENDORED.search(p)
                       and not unbuilt(p, left_out)):
         locks = MANIFESTS[os.path.basename(rel)]
         d = pathlib.Path(rel).parent
+        if os.path.basename(rel) == "pyproject.toml" and declares_no_dependency(tree / rel):
+            continue
         if not any((tree / parent / lock).exists() for parent in (d, *d.parents) for lock in locks):
             out.append(_finding("advisories", "fuguhiki", "MEDIUM", rel, f"{rel} has no lockfile ({' / '.join(locks)})"))
     return out

@@ -66,10 +66,11 @@ def is_licence(path):
 
 def shipped_by_standard(repo, head, path, standard=None):
     """True when `path` is one of the standard's tooling files and its blob at `head` is in the standard's objects,
-    so the project carries a copy it did not change (D-111)."""
-    if path not in STANDARD_TOOLING:
-        return False
+    so the project carries a copy it did not change (D-111). On a machine without the standard nothing can tell a copy
+    from a change, so the file is reviewed like other code: more is read, never less (D-227)."""
     standard = standard or STANDARD_REPO
+    if path not in STANDARD_TOOLING or not standard.exists():
+        return False
     env = dict(gitrange.git_env(), GIT_LITERAL_PATHSPECS="1")
     entry = _git(repo, "ls-tree", "-z", head, "--", path, env=env).split(b"\0")[0]
     if not entry:

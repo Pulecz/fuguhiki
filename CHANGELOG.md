@@ -4,7 +4,14 @@ Versions per DESIGN's scope ladder (D-105, amended by D-113: 0.2 the floor, 0.3 
 stamp, 0.5 the sweep by hand + fuzzing (D-115), 1.0.0 every Trust status row passes). `__version__` is also part
 of the review cache key (principle 7), so a bump re-reviews anything resumed from an older run.
 
-## Unreleased
+## 0.5.14 - 2026-12-22
+- The release gate counts reviews on claude-opus-5-6 only; before, on claude-fable-5-1 only. The README lists which
+  models were measured and which were not (T-095, D-228).
+- An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
+- fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
+  asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's
+  copy of that tooling like other code. Both stopped with an error before (T-140, D-227).
+- The dependency scan no longer reports a missing lockfile for a `pyproject.toml` that declares no dependency (D-227).
 - git never asks the terminal for credentials: `gitrange.git_env` sets `GIT_TERMINAL_PROMPT=0`, so a remote that
   answers 401 fails at once in `pr`, `tagpin` and the upstream mirrors (T-097, D-038).
 - `own fuzz` files a crash at its own place. The place comes from the crash report's cause line, or else from the first

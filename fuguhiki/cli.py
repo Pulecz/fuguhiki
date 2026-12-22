@@ -347,6 +347,8 @@ def _fuzz(args):
             print(f"{prof.name} at {args.pin or prof.pin}: {len(names)} target(s) ({', '.join(names)}), "
                   f"{args.seconds} s each after one build; bench_kit's marker before each{wait}; no tokens")
             return 0
+        if fuzz.MARKER is None:
+            print(f"  {fuzz.NO_BENCH_KIT} (D-227)")
         rows = fuzz.run(st, prof, args.seconds, args.target, pin=args.pin, wait_min=args.wait_min)
     except (store.StoreError, profile.ProfileError, fuzz.FuzzError, sandbox.SandboxError) as exc:
         print(f"fuguhiki: {exc}", file=sys.stderr)

@@ -1,4 +1,7 @@
-dist/
+# dist/*, not dist/: git cannot re-include a file of an excluded folder. The AUR PKGBUILD is tracked (D-227).
+dist/*
+!dist/.gitignore
+!dist/PKGBUILD
 docs/proposal/answers.json
 __pycache__/
 /STATUS.md
