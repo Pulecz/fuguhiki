@@ -644,6 +644,12 @@ class Command(Base):
                 got = reader.read_one(Fetch.PKG, mock.Mock(refused=[], texts=[], binaries=[], nearly=[], given=True, facts={}, parts=()), "m", self.tmp / "none")
                 self.assertEqual((got.status, got.verdict, got.flagged, got.reasons), (invoke.ERROR, "ERROR", False, ["the answer cannot be judged: ValueError"]))
 
+    def test_an_error_in_the_log_keeps_the_verdict(self):   # D-249
+        with mock.patch.object(reader, "_events", side_effect=MemoryError):
+            rc, out, _ = self.packages(events(answer("MALICIOUS", [QUOTED])))
+        self.assertEqual(rc, 1)
+        self.assertIn("1 package(s), 1 flagged, 0 not read", out)
+
     def test_an_error_takes_no_alarm_back(self):   # D-249
         for output, stop, verdict, words in (
                 (events(answer("MALICIOUS", [QUOTED])), False, "MALICIOUS", "MALICIOUS, and its evidence could not be checked (D-249)"),

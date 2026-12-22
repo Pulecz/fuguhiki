@@ -934,8 +934,9 @@ def read_one(pkg, fetched, model, raw_path, claude="claude", timeout=TIMEOUT, wr
     outcome = review.confined(invoke.run(
         prompt(pkg, fetched), model, SYSTEM, SCHEMA, timeout, claude=claude, tools=review.TOOLS,
         wrap=lambda command: wrap(fetched.tree, command), raw_path=raw_path))
-    events = _events(raw_path)
+    events = []
     try:
+        events = _events(raw_path)
         return judge(outcome, events, fetched)
     except Exception as exc:   # any error at all
         answer = outcome.answer if isinstance(outcome.answer, dict) else {}

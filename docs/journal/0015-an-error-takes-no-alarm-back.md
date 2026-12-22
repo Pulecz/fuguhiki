@@ -1,7 +1,7 @@
 # 0015 - An error takes no alarm back
 
 - **Date:** 2026-12-22
-- **Commits:** this commit
+- **Commits:** 52d5644 and the commit after it
 - **Tier:** 2
 - **Decisions:** D-249
 
@@ -18,7 +18,7 @@
 
 ## Results
 - The review of 71f6b6f..b48139f on claude-opus-5-6 reported 2 LOW findings, the first two points above.
-- The 20 answers measured in journal 0012 are judged the same by the changed code. The suite has 661 tests here.
+- The 20 answers measured in journal 0012 are judged the same by the changed code. The suite has 662 tests here.
 
 ## Assumptions + risks
 - **Assumed:** an error in the judging is rare, so a flag without checked evidence is too.
