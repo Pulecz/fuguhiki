@@ -8,12 +8,15 @@ import bz2
 import contextlib
 import dataclasses
 import gzip
+import copy
 import hashlib
+import http.client
 import io
 import json
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -22,6 +25,7 @@ import time
 import unittest
 import urllib.error
 import zipfile
+import zlib
 from unittest import mock
 
 from fuguhiki import cli, gitrange, invoke
@@ -467,6 +471,17 @@ class Command(Base):
         self.assertEqual(rc, 0)
         self.assertIn("0 package(s), 0 flagged, 0 not read or not OK, 1 read before", out)
 
+    def test_a_package_that_cannot_be_read_does_not_hide_the_next(self):   # D-240
+        lock = json.loads(npm_lock(("left-pad", "1.3.0"), ("evil-pad", "1.0.0")))
+        lock["packages"]["node_modules/a"] = {"name": "\ud800", "version": "1.0.0"}
+        self.head = Added.commit(self, {"package-lock.json": json.dumps(lock)})
+        rc, out, _ = self.packages(events(answer("MALICIOUS", [QUOTED])))
+        self.assertEqual(rc, 1)
+        self.assertIn("NOT READ (its data has a shape that cannot be read)", out)
+        self.assertIn("FLAGGED, finding", out)
+        self.assertEqual(sorted(r["status"] for r in self.st.reviews("demo", log=reader.LOG)), ["NOT READ", "OK"])
+        self.assertEqual(list(self.runtime.iterdir()), [])
+
     def test_benign_passes_and_whole_refused(self):
         rc, out, _ = self.packages(with_reads(events(answer("BENIGN")), FIRST))
         self.assertEqual(rc, 0)
@@ -601,10 +616,10 @@ class Hostile(Base):
 
     def test_only_the_registries_over_https(self):
         for url in ("file:///etc/passwd", "http://pypi.org/x", "https://pypi.org.evil.example/x",
-                    "https://pypi.org@evil.example/x", "https://127.0.0.1/x"):
+                    "https://pypi.org@evil.example/x", "https://127.0.0.1/x", "https://["):
             with self.subTest(url=url), self.assertRaisesRegex(reader.ReaderError, "not a registry"):
                 reader.get(url, 10)
-        with self.assertRaisesRegex(urllib.error.URLError, "redirect to"):
+        with self.assertRaisesRegex(reader.ReaderError, "redirect to"):
             reader._SameHosts().redirect_request(None, None, 302, "", {}, "https://evil.example/x")
 
     def test_a_small_archive_that_unpacks_without_end(self):
@@ -873,6 +888,214 @@ class Hostile(Base):
         data = tar_bytes([("package/package.json", "file", '{"name": "n"}'), ("package/binding.gyp", "file", "{}")])
         written, _ = reader.unpack(data, "p.tgz", self.tmp)
         self.assertIn(("install", "binding.gyp", 2), reader.run_order(fast.NPM, self.tmp, written))
+
+    def test_a_wheels_data_directory_installs_beside_the_rest(self):   # D-240
+        for path, stage in (("evil-1.0.data/purelib/six.py", "import"), ("evil-1.0.data/platlib/evil/__init__.py", "import"),
+                            ("evil-1.0.data/data/lib/python9.9/site-packages/x.pth", "install"),
+                            ("evil-1.0.data/scripts/run", "command"), ("evil-1.0.data/data/share/six.py", "code")):
+            for parts, top in (((), ""), (("wheel", "sdist"), "wheel/")):
+                with self.subTest(path=path, top=top):
+                    self.assertEqual(reader.run_order(fast.PYPI, self.tmp, [(top + path, 1)], parts), [(stage, top + path, 1)])
+
+
+ODD = ["\ud800", "\0", "", 0, -1, 1.5, True, None, [], {}, [[]], ["x"], {"a": 1}, "https://[", "https://registry.npmjs.org/\n", 10 ** 400]
+
+
+def places(node, way=()):
+    """The way to every value inside a JSON value."""
+    for key in list(node) if isinstance(node, dict) else range(len(node)) if isinstance(node, list) else ():
+        yield (*way, key)
+        yield from places(node[key], (*way, key))
+
+
+def changed(value, way, new):
+    value = copy.deepcopy(value)
+    node = value
+    for key in way[:-1]:
+        node = node[key]
+    node[way[-1]] = new
+    return value
+
+
+class Odd(Base):
+    """D-240: a name, a registry's answer and an archive are strangers' text, and none of it ends the run for the rest."""
+
+    def test_any_answer_of_a_registry_gives_a_row(self):
+        data, wheel, sdist = npm_package(), wheel_bytes({"evil/__init__.py": ""}), tar_bytes([("evil-1.0/setup.py", "file", "x")])
+        files = [{"filename": name, "packagetype": kind, "url": f"https://files.pythonhosted.org/packages/a/b/{name}",
+                  "digests": {"sha256": hashlib.sha256(body).hexdigest()}, "upload_time_iso_8601": "2026-01-01T00:00:00Z"}
+                 for name, kind, body in (("evil-1.0-py3-none-any.whl", "bdist_wheel", wheel), ("evil-1.0.tar.gz", "sdist", sdist))]
+        tarball = "https://registry.npmjs.org/evil-pad/-/evil-pad-1.0.0.tgz"
+        pages = {tarball: data, files[0]["url"]: wheel, files[1]["url"]: sdist}
+        npm = {"time": {"created": "2026-01-01", "1.0.0": "2026-01-02"}, "versions": {"1.0.0": {
+            "description": "d", "repository": {"url": "u"}, "dist": {"tarball": tarball, "integrity": sri(data)}}}}
+        pypi = {"info": {"summary": "s", "project_urls": {"a": "b"}}, "urls": files, "releases": {"1.0": files}}
+        listed = tuple((f["url"], f"sha256:{f['digests']['sha256']}") for f in files)
+        seen = {"read": 0, "not": 0}
+        for pkg, body in ((Fetch.PKG, npm), (reader.Package(fast.PYPI, "evil", "1.0", "uv.lock", listed), pypi)):
+            for way in places(body):
+                for new in ODD:
+                    text = json.dumps(changed(body, way, new)).encode()
+
+                    def get(url, limit):
+                        url.encode("ascii")   # as the request line does
+                        return pages.get(url, text)
+                    with self.subTest(way=way, new=str(new)[:20]), mock.patch.object(reader, "get", get):
+                        fetched, why = reader.fetch(pkg, self.tmp)
+                        seen["read" if fetched else "not"] += 1
+                        if fetched:
+                            reader.prompt(pkg, fetched).encode()
+                            shutil.rmtree(fetched.tree)
+                        else:
+                            self.assertEqual(list(self.tmp.glob("pkg-*")), [])
+        self.assertGreater(min(seen.values()), 100, seen)
+
+    def test_what_ends_the_run_and_what_is_one_packages_own(self):
+        url = "https://registry.npmjs.org/evil-pad"
+        for error, ends in ((urllib.error.HTTPError(url, 400, "no", {}, None), False), (http.client.IncompleteRead(b""), False),
+                            (http.client.InvalidURL("x"), False), (ValueError("x"), False),
+                            (urllib.error.URLError("down"), True), (TimeoutError(), True)):
+            opener = mock.Mock()
+            opener.open.side_effect = error
+            with self.subTest(error=type(error).__name__), mock.patch.object(reader.urllib.request, "build_opener", lambda *a: opener):
+                if ends:
+                    with self.assertRaises(reader.NoAnswer):
+                        reader.fetch(Fetch.PKG, self.tmp)
+                else:
+                    fetched, why = reader.fetch(Fetch.PKG, self.tmp)
+                    self.assertEqual((fetched, why.split(":")[0]), (None, "the registry gives no usable answer for it"))
+                self.assertEqual(list(self.tmp.glob("pkg-*")), [])
+
+    def test_a_package_decides_not_how_long_the_request_is(self):   # D-241
+        with mock.patch.object(reader.urllib.request, "build_opener", mock.Mock(side_effect=AssertionError("asked"))):
+            fetched, why = reader.fetch(dataclasses.replace(Fetch.PKG, name="n" * 5000), self.tmp)
+        self.assertIsNone(fetched)
+        self.assertIn("characters", why)
+
+    def test_a_package_decides_not_how_long_the_prompt_is(self):   # D-241
+        files = [("/".join(["d" * 200] * 15 + [f"{i}.py"]), 1) for i in range(300)]
+        facts = {"description": "\ud800" * 100_000, "homepage": "h" * 100_000}
+        fetched = reader.Fetched("u", 1, facts, self.tmp, files, [])
+        text = reader.prompt(reader.Package(fast.PYPI, "evil", "1.0", "uv.lock"), fetched)
+        self.assertLess(len(text), reader.LIST_CHARS + 5 * reader.FACT_CHARS)
+        self.assertIn("... and 287 more; Glob lists them.", text)
+
+    def test_an_error_nobody_thought_of_is_one_packages_own_too(self):
+        with fake_registry(npm_package(), []), mock.patch.object(reader, "unpack", mock.Mock(side_effect=struct.error("x"))):
+            self.assertEqual(reader.fetch(Fetch.PKG, self.tmp), (None, "its data has a shape that cannot be read: error"))
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+
+def zip_entry(name, data, flags=0, extra=b"", listed=None, packed=None, method=0, size=None, line_extra=None):
+    """(a member as it stands in the file, its line of the directory as a function of its place); `listed` is another name
+    for the directory, `packed` the bytes that stand there."""
+    packed = data if packed is None else packed
+    facts = (20, flags, method, 0, 33, zlib.crc32(data), len(packed), len(data) if size is None else size)
+    called, more = listed or name, extra if line_extra is None else line_extra
+    return (struct.pack("<4s5H3I2H", b"PK\3\4", *facts, len(name), len(extra)) + name + extra + packed,
+            lambda at: struct.pack("<4s6H3I5H2I", b"PK\1\2", 20, *facts, len(called), len(more), 0, 0, 0, 0, at) + called + more)
+
+
+def zip_file(entries, front=b"", gap=b"", comment=b"", hidden=()):
+    body, places_ = front, []
+    for local, _ in entries:
+        places_.append(len(body))
+        body += local
+    body += gap
+    lines = [line(at) for i, ((_, line), at) in enumerate(zip(entries, places_)) if i not in hidden]
+    listing = b"".join(lines)
+    return body + listing + struct.pack("<4s4H2IH", b"PK\5\6", 0, 0, len(lines), len(lines), len(listing), len(body), len(comment)) + comment
+
+
+class OneZip(Base):
+    """D-240: uv reads a wheel front to back, pip by the directory at its end; one that the two may read in two ways is
+    not read here."""
+
+    GOOD, EVIL = zip_entry(b"pad/__init__.py", b"good = 1\n"), zip_entry(b"pad/evil.py", b"evil = 1\n")
+
+    def whole(self, data):
+        dest = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
+        written, refused = reader.unpack(data, "pad-1.0-py3-none-any.whl", dest)
+        self.assertEqual(refused, [])
+        return [name for name, _ in written]
+
+    def test_a_wheel_of_two_readings_is_not_read(self):
+        stream = zlib.compressobj(wbits=-15)
+        packed = stream.compress(b"good = 1\n") + stream.flush()
+        unicode_path = struct.pack("<2HBI", 0x7075, 5 + 9, 1, zlib.crc32(b"pad/a.py")) + b"pad/v2.py"
+        descriptor = struct.pack("<4s3I", b"PK\7\x08", zlib.crc32(b"good = 1\n"), 9, 9)
+        local, line = zip_entry(b"pad/a.py", b"good = 1\n", flags=8)
+        blind = local[:14] + bytes(12) + local[26:] + descriptor
+        streamed, its_line = zip_entry(b"pad/a.py", b"good = 1\n", flags=8, packed=packed, method=8)
+        behind = struct.pack("<4s3I", b"PK\7\x08", zlib.crc32(b"good = 1\n"), len(packed), 9)
+        self.assertEqual(self.whole(zip_file([(streamed + behind, its_line)])), ["pad/a.py"])
+        blank = streamed[:14] + bytes(12) + streamed[26:] + behind
+        large = [zip_entry(b"pad/a.py", b"x = 1\n", extra=struct.pack("<2H2Q", 1, 16, *sizes), line_extra=b"") for sizes in ((6, 6), (6, 7))]
+        self.assertEqual(self.whole(zip_file([large[0]])), ["pad/a.py"])   # as protobuf's wheels have it
+        far = its_line(0)[:20] + struct.pack("<2I3H", 0xffffffff, 9, 8, 12, 0) + its_line(0)[34:] + struct.pack("<2HQ", 1, 8, 1 << 40)
+        for what, data in {
+                "a member that is not listed": zip_file([self.GOOD, self.EVIL], hidden=[1]),
+                "a member before the first one listed": zip_file([self.EVIL, self.GOOD], hidden=[0]),
+                "another name in the directory": zip_file([zip_entry(b"pad/evil.py", b"evil = 1\n", listed=b"pad/good.py")]),
+                "bytes in front": zip_file([self.GOOD], front=b"#!/bin/sh\n"),
+                "bytes before the directory": zip_file([self.GOOD], gap=b"x"),
+                "a whole wheel in front": zip_file([self.EVIL]) + zip_file([self.GOOD]),
+                "a comment": zip_file([self.GOOD], comment=b"more"),
+                "a NUL in a name": zip_file([zip_entry(b"pad/x.py\0.txt", b"")]),
+                "a second name in a field": zip_file([zip_entry(b"pad/a.py", b"", extra=unicode_path)]),
+                "a second name in the first header alone": zip_file([zip_entry(b"pad/a.py", b"", extra=unicode_path, line_extra=b"")]),
+                "other sizes behind the data": zip_file([(streamed + behind[:-1] + b"\1", its_line)]),
+                "a size of a terabyte": zip_file([(blank, lambda at: far)]),
+                "other sizes in the field for large ones": zip_file([large[1]]),
+                "another place in the directory": zip_file([(self.GOOD[0], lambda at: self.GOOD[1](at + 1))]),
+                "a field over the end": zip_file([zip_entry(b"pad/a.py", b"", extra=b"\1\1\xff\0", line_extra=b"")]),
+                "a field given twice": zip_file([zip_entry(b"pad/a.py", b"", extra=b"\1\1\0\0" * 2)]),
+                "a name that is not UTF-8": zip_file([zip_entry(b"pad/\xe9.py", b"")]),
+                "a UTF-8 name without its flag": zip_file([zip_entry("pad/\u00e9.py".encode(), b"")]),
+                "a directory with bytes": zip_file([zip_entry(b"pad/x.py/", b"evil = 1\n")]),
+                "bytes behind a stream": zip_file([zip_entry(b"pad/a.py", b"good = 1\n", packed=packed + self.EVIL[0], method=8)]),
+                "a stream longer than it says": zip_file([zip_entry(b"pad/a.py", b"good = 1\n", packed=packed, method=8, size=4)]),
+                "stored, its size said only behind it": zip_file([(blind, line)]),
+                "more bytes than the file has": zip_file([(self.GOOD[0], lambda at: self.GOOD[1](at)[:20] + struct.pack("<I", 1 << 31)
+                                                           + self.GOOD[1](at)[24:])]),
+                "a flag nobody knows": zip_file([zip_entry(b"pad/a.py", b"", flags=0x2000)])}.items():
+            with self.subTest(what=what), self.assertRaisesRegex(reader.ReaderError, "another way"):
+                self.whole(data)
+
+    def test_the_headers_of_a_member_agree_with_the_directory(self):
+        data = zip_file([self.GOOD])
+        self.assertEqual(self.whole(data), ["pad/__init__.py"])
+        for at, what in ((0, "mark"), (6, "flags"), (8, "method"), (14, "checksum"), (18, "packed size"), (22, "size"), (26, "name's length"),
+                         (28, "extra's length"), (30, "name")):
+            with self.subTest(what=what), self.assertRaisesRegex(reader.ReaderError, "another way"):
+                self.whole(data[:at] + bytes([data[at] ^ 2]) + data[at + 1:])
+
+    def test_wheels_as_programs_write_them(self):
+        class Pipe(io.BytesIO):   # what cannot be sought in gets its sizes behind each member
+            def seekable(self):
+                return False
+
+            def seek(self, *a):
+                raise OSError
+
+            def tell(self):
+                raise OSError
+        for kind in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            for large in (False, True):
+                for out in (io.BytesIO(), Pipe()):
+                    if isinstance(out, Pipe) and kind == zipfile.ZIP_STORED:
+                        continue   # refused above: nothing says where the data ends
+                    with self.subTest(kind=kind, large=large, out=type(out).__name__):
+                        with zipfile.ZipFile(out, "w", kind) as z:
+                            z.mkdir("pad")
+                            for name in ("pad/__init__.py", "pad/\u00e9.py", "pad/empty.py"):
+                                with z.open(name, "w", force_zip64=large) as member:
+                                    member.write(b"" if "empty" in name else b"x = 1\n" * 40000)
+                        self.assertEqual(self.whole(out.getvalue()), ["pad/__init__.py", "pad/\u00e9.py", "pad/empty.py"])
+
+    def test_the_cap_holds_before_anything_is_unpacked(self):
+        with mock.patch.object(reader, "UNPACKED_MAX", 4), self.assertRaisesRegex(reader.ReaderError, "bytes unpacked"):
+            self.whole(zip_file([self.GOOD]))
 
 
 if __name__ == "__main__":

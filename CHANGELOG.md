@@ -38,6 +38,14 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
     a version twice, and for an npm package without a `package.json`.
 - The review of that fix found 3 more (T-151, D-239, journal 0188): a hash in `uv.lock` counts only for the URL it stands
   with, and a link in a tar only for the target its raw headers name.
+- The review of that one found 1, and a search for its kind found more (T-152, D-240, journal 0190). What a user notices:
+  - `own review --packages` says NOT READ for a package with an odd name, registry answer or archive, and reads the
+    others. Before, one such package could end the whole run with a traceback.
+  - It says NOT READ for a wheel that two programs could read in two ways, and wants the files a wheel keeps under
+    `.data/purelib` read like any other code that runs on import.
+  - `own fast` stops the commit and names the package when a name or a registry's answer cannot be read.
+  - A package's description and file names are cut in the prompt, so no package makes a call large (T-153, D-241).
+  - A model's answer that lacks the shape it was asked for is an ERROR.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
   asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's

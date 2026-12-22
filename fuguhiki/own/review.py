@@ -561,10 +561,11 @@ def answer_hints(st, name, numbers, answer, model, run_id, span):
     give no verdict (`unknown`)."""
     counts = dict.fromkeys((*VERDICTS, "unanswered", "unknown"), 0)
     done = set()
-    for item in answer.get("hints") or []:
+    hints = answer.get("hints")
+    for item in hints if isinstance(hints, list) else []:
         n = item.get("n") if isinstance(item, dict) else None
         verdict = item.get("verdict") if isinstance(item, dict) else None
-        if isinstance(n, bool) or n not in numbers or n in done or verdict not in VERDICTS:
+        if type(n) is not int or n not in numbers or n in done or verdict not in VERDICTS:
             counts["unknown"] += 1
             continue
         done.add(n)

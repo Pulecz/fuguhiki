@@ -219,7 +219,20 @@ class Parse(unittest.TestCase):
         self.assertEqual(out.status, invoke.ERROR)
         self.assertTrue(any("structured_output" in r for r in out.reasons))
 
+    def test_an_answer_of_another_shape_is_an_error(self):   # D-240
+        schema = {"type": "object", "required": ["verdict", "findings"], "properties": {
+            "verdict": {"type": "string", "enum": ["CLEAN", "FLAGGED"]}, "hints": {"type": "array"},
+            "findings": {"type": "array", "items": {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}}}}
+        for answer, status in (({"verdict": "CLEAN", "findings": [{"n": 1}]}, invoke.OK),
+                               ({"verdict": "CLEAN", "findings": [], "hints": 7}, invoke.OK),   # nobody has to give one
+                               ({"verdict": "FINE", "findings": []}, invoke.ERROR), ({"verdict": "CLEAN"}, invoke.ERROR),
+                               ({"verdict": "CLEAN", "findings": 3}, invoke.ERROR), ({"verdict": "CLEAN", "findings": ["x"]}, invoke.ERROR),
+                               ({"verdict": "CLEAN", "findings": [{"n": True}]}, invoke.ERROR), (["CLEAN"], invoke.ERROR)):
+            with self.subTest(answer=answer):
+                self.assertEqual(invoke.parse(event_array(result_event(structured=answer)), MODEL, schema).status, status)
+
     def test_not_json(self):
+        self.assertEqual(invoke.parse("[" * 200_000, MODEL).status, invoke.ERROR)   # nested past what Python reads
         out = invoke.parse("not json at all", MODEL)
         self.assertEqual(out.status, invoke.ERROR)
         self.assertTrue(any("not JSON" in r for r in out.reasons))

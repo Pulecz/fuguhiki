@@ -393,7 +393,7 @@ class ReadOnly(Base):
 
 class Environment(unittest.TestCase):
     def test_git_env_is_the_fixed_set(self):
-        env = gitrange.git_env({"HOME": "/h", "PATH": "/p", "LANG": "cs_CZ.UTF-8", "GIT_DIR": "/elsewhere", "GIT_EXTERNAL_DIFF": "x"})
+        env = gitrange.git_env({"HOME": "/h", "PATH": "/p", "LANG": "xx_XX.UTF-8", "GIT_DIR": "/elsewhere", "GIT_EXTERNAL_DIFF": "x"})
         self.assertEqual(env, {"HOME": "/h", "PATH": "/p", "LANG": "C.UTF-8", "GIT_CONFIG_GLOBAL": "/dev/null",
                                "GIT_CONFIG_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
 

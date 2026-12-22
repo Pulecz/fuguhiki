@@ -14,6 +14,7 @@ import dataclasses
 import datetime
 import gzip
 import hashlib
+import http.client
 import io
 import itertools
 import json
@@ -23,6 +24,7 @@ import pathlib
 import posixpath
 import re
 import secrets
+import struct
 import sys
 import tarfile
 import tempfile
@@ -45,6 +47,9 @@ UNPACKED_MAX = 100 * 1024 * 1024
 HOSTS = ("registry.npmjs.org", "pypi.org", "files.pythonhosted.org")   # nothing else is fetched (D-233)
 RUNS_FIRST = ("install", "import", "command")   # a file of these stages left unread leaves the package unread (D-233)
 LIST_MAX = 400                        # file lines in the prompt; Glob lists the rest
+LIST_CHARS = 40_000                   # and their length together: a path may have 4,096 characters (D-241)
+FACT_CHARS = 1000                     # of each thing the registry says of a package: a description has no limit of its own
+URL_MAX = 2000                        # longer than any of a registry's; a server may drop a longer one without an answer
 TIMEOUT = 900
 NET_TIMEOUT = 60
 QUOTE_MIN = 8                         # an evidence line shorter than this proves nothing
@@ -97,7 +102,11 @@ LINK = "link or device"
 
 
 class ReaderError(RuntimeError):
-    """A registry that does not answer, or a range that cannot be read: the run stops, it never skips silently."""
+    """A range that cannot be read ends the run. About one package it makes that one NOT READ, never the others (D-240)."""
+
+
+class NoAnswer(ReaderError):
+    """A registry that cannot be reached: the run stops, it never skips silently."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -200,21 +209,27 @@ def added(repo, base, head):
 def _registry_url(url):
     """https, on a host of HOSTS: a registry's answer names the archive's URL, and `file:` or an address of the local
     network is a URL too (D-233)."""
-    parts = urllib.parse.urlsplit(str(url))
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+    except ValueError:   # `https://[` is no URL
+        return False
     return parts.scheme == "https" and parts.netloc in HOSTS
 
 
 class _SameHosts(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _registry_url(newurl):
-            raise urllib.error.URLError(f"a redirect to {newurl[:200]}")
+            raise ReaderError("a redirect to another host (D-233)")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def get(url, limit):
-    """The body, or None for a 404. Over `limit` bytes raises ReaderError; so does no answer, or another host's URL."""
+    """The body, or None for a 404. Over `limit` bytes raises ReaderError; so does an error of the registry or another
+    host's URL. No answer at all raises NoAnswer."""
     if not _registry_url(url):
         raise ReaderError("a URL that is not a registry's over https (D-233)")
+    if len(url) > URL_MAX:   # made of a name in the lockfile: no answer would end the run for the other packages
+        raise ReaderError(f"a URL of more than {URL_MAX:,} characters (D-241)")
     host = urllib.parse.urlsplit(url).netloc   # the errors are printed, and the rest of the URL names a package (D-065)
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
     try:
@@ -225,7 +240,9 @@ def get(url, limit):
             return None
         raise ReaderError(f"{host}: HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError) as exc:
-        raise ReaderError(f"{host}: no answer ({type(exc).__name__})") from None
+        raise NoAnswer(f"{host}: no answer ({type(exc).__name__})") from None
+    except (http.client.HTTPException, ValueError) as exc:   # a URL no request can hold, or half an answer
+        raise ReaderError(f"{host}: cannot be asked for it ({type(exc).__name__})") from None
     if len(data) > limit:
         raise ReaderError(f"{host}: more than {limit:,} bytes (D-192)")
     return data
@@ -367,6 +384,8 @@ def _members(data, filename, npm=False):
         if data.count(b"PK\x01\x02") > 4 * MEMBERS_MAX:   # the directory alone would fill the memory
             raise ReaderError(f"{filename}: more than {4 * MEMBERS_MAX:,} members (D-233)")
         z = zipfile.ZipFile(io.BytesIO(data))
+        if not _one_zip(data, z):
+            raise ReaderError(f"{filename}: another program may read this zip in another way (D-240)")
         for info in z.infolist():   # a member's mode may say link or pipe: pip and uv write its bytes to a file (D-235)
             if info.is_dir():
                 yield info.filename, "dir", 0, None
@@ -396,6 +415,83 @@ def _members(data, filename, npm=False):
             yield info.name, "file", target.size, (lambda i=target: t.extractfile(i))
         else:
             yield info.name, LINK if npm else NO_FILE, 0, None   # npm drops a link; pip unpacks it
+
+
+LOCAL = struct.Struct("<4s5H3I2H")   # mark, version, flags, method, time, date, checksum, packed, size, name, extra
+END = struct.Struct("<4s4H2IH")      # mark, two disk numbers, two counts, the directory's size and place, comment
+ZIP_FLAGS = 0x80e                    # how it was compressed, sizes behind the data, a UTF-8 name; no other is read here
+ZIP64, UNICODE_PATH = 0x0001, 0x7075
+
+
+def _extra(raw):
+    """{tag: value} of a zip header's extra fields, or None unless they fill it from end to end, each once."""
+    found, at = {}, 0
+    while at < len(raw):
+        tag, size = struct.unpack_from("<2H", raw, at) if at + 4 <= len(raw) else (0, len(raw))
+        if at + 4 + size > len(raw) or tag in found:
+            return None
+        found[tag] = raw[at + 4:at + 4 + size]
+        at += 4 + size
+    return found
+
+
+def _fills(packed, size):
+    """Whether the compressed bytes are one stream of `size` bytes with nothing behind its end."""
+    stream, out = zlib.decompressobj(-zlib.MAX_WBITS), 0
+    while not stream.eof and out <= size:
+        piece = stream.decompress(packed, 1 << 20)
+        packed, out = stream.unconsumed_tail, out + len(piece)
+        if not piece:
+            break
+    return stream.eof and not stream.unused_data and out == size
+
+
+def _one_zip(data, z):
+    """Whether a program that reads the zip front to back sees the members of its directory and no others (D-240). uv
+    reads a wheel of the registry that way, by the header before each member; pip and Python's zipfile go by the
+    directory at the end. A member that only one of them sees is one that nobody reads here. So the members must follow
+    each other from the first byte to the directory, each with the same facts in both places, and the end record is the
+    last thing in the file."""
+    infos = sorted(z.infolist(), key=lambda info: info.header_offset)
+    if sum(info.file_size for info in infos) > 2 * UNPACKED_MAX:
+        raise ReaderError(f"more than {2 * UNPACKED_MAX:,} bytes unpacked (D-233)")
+    at = 0
+    for info, after in zip(infos, [*(info.header_offset for info in infos[1:]), z.start_dir]):
+        if info.header_offset != at or max(at + LOCAL.size, info.compress_size) > len(data):
+            return False
+        mark, _, flags, method, _, _, crc, packed, size, named, more = LOCAL.unpack_from(data, at)
+        name, start = data[at + LOCAL.size:at + LOCAL.size + named], at + LOCAL.size + named + more
+        extra, listed = _extra(data[start - more:start]), _extra(info.extra)
+        if mark != b"PK\3\4" or flags != info.flag_bits or flags & ~ZIP_FLAGS or method != info.compress_type \
+                or extra is None or listed is None or UNICODE_PATH in extra or UNICODE_PATH in listed \
+                or not info.filename == info.orig_filename == name.decode(("ascii", "utf-8")[flags >> 11], "replace") \
+                or info.is_dir() and info.file_size:
+            return False
+        real, end = (info.CRC, info.compress_size, info.file_size), start + info.compress_size
+        if ZIP64 in extra:   # the sizes of a large member; left in place for a small one by the tool that made protobuf's
+            if len(extra[ZIP64]) != 16:
+                return False
+            large = struct.unpack("<2Q", extra[ZIP64])
+            if (packed, size) == (0xffffffff, 0xffffffff):
+                size, packed = large
+            elif large != (info.file_size, info.compress_size):
+                return False
+        if flags & 8:   # they stand behind the data, and a reader finds the end of the data by the data alone
+            if any(said not in (0, fact) for said, fact in zip((crc, packed, size), real)) \
+                    or method == zipfile.ZIP_STORED and info.compress_size and not packed \
+                    or data[end:after] not in [first + struct.pack(form, *real) for first in (b"", b"PK\7\x08")
+                                               for form in ("<3I", "<I2Q")]:
+                return False
+            end = after
+        elif (crc, packed, size) != real:
+            return False
+        if method == zipfile.ZIP_DEFLATED and not _fills(data[start:start + info.compress_size], info.file_size):
+            return False
+        at = end
+    end = z.start_dir
+    for _ in infos:
+        end += 46 + sum(struct.unpack_from("<3H", data, end + 28))
+    return at == z.start_dir and data[end:] == END.pack(b"PK\5\6", 0, 0, len(infos), len(infos), end - at, at, 0)
 
 
 OCTAL = re.compile(rb" *[0-7]+[ \0]*")
@@ -564,7 +660,25 @@ def scratch():
 
 def fetch(pkg, work):
     """The package unpacked under `work`, or (None, why it is not read): gone, over 20 MB, unreadable, a hash that
-    differs from the registry's, or a lockfile that pins another file than the registry holds (D-233)."""
+    differs from the registry's, a lockfile that pins another file than the registry holds (D-233), or data in no shape
+    that the code knows. A name, a registry's answer and an archive are written by strangers: whatever is in them, it
+    keeps one package unread and never ends the run for the others (D-240)."""
+    tree, done = pathlib.Path(tempfile.mkdtemp(prefix="pkg-", dir=work)), None
+    try:
+        done, why = _fetched(pkg, tree)
+    except NoAnswer:
+        raise
+    except ReaderError as exc:
+        why = f"the registry gives no usable answer for it: {exc}"
+    except Exception as exc:   # any error at all, since a stranger chooses which one; the row and the exit code say it
+        why = f"its data has a shape that cannot be read: {type(exc).__name__}"
+    finally:
+        if done is None:
+            cleanup.remove_tree(tree)
+    return done, why
+
+
+def _fetched(pkg, tree):
     if pkg.moved:
         return None, "the lockfile fetches a file that is not this package's own on the registry"
     meta = metadata(pkg)
@@ -579,11 +693,7 @@ def fetch(pkg, work):
         return None, "two files of this version fit this machine equally well"
     if pkg.registry == fast.PYPI and meta["installs"] not in pkg.files:
         return None, "the lockfile does not list the file that fits this machine best, or it lists the version twice"
-    tree = pathlib.Path(tempfile.mkdtemp(prefix="pkg-", dir=work))
-    done, why = _fetch_into(tree, meta, pinned)
-    if done is None:
-        cleanup.remove_tree(tree)
-    return done, why
+    return _fetch_into(tree, meta, pinned)
 
 
 def _fetch_into(tree, meta, pinned):
@@ -666,6 +776,10 @@ def _node_files(entry, sizes):
         [name for name in ("index.js", "index.json", "index.node") if name in sizes]
 
 
+# what a wheel holds here is installed as if it stood at the top (D-240)
+BESIDE = re.compile(r"^[^/]+\.data/(?:purelib|platlib|data/lib/python\d[^/]*/site-packages)/")
+
+
 def run_order(registry, tree, written, parts=()):
     """[(stage, path, bytes)]: install time first, then what loads on import, the commands, other code, then data.
     `parts` are the top directories of a version's wheel and sdist when both are there."""
@@ -700,7 +814,7 @@ def run_order(registry, tree, written, parts=()):
                 stage.setdefault(path, "command")
     for path in sizes:
         base = posixpath.basename(path)
-        inner = path.split("/", 1)[1] if parts else path
+        inner = BESIDE.sub("", path.split("/", 1)[1] if parts else path)
         if registry == fast.PYPI and (base in ("setup.py", "pyproject.toml", "setup.cfg") and "/" not in inner
                                       or base.endswith(".pth")):
             stage.setdefault(path, "install")
@@ -721,12 +835,19 @@ def prompt(pkg, fetched):
     """The user message: everything the publisher wrote, the name and the file names included, between data markers
     (D-233)."""
     ordered = run_order(pkg.registry, fetched.tree, fetched.written, fetched.parts)
-    data = [f"Package: {pkg.name} {pkg.version}", *(f"{k.capitalize()}: {v or '(none)'}" for k, v in fetched.facts.items())]
-    files = [f"{s} {p} {n}" for s, p, n in ordered[:LIST_MAX]]
-    if len(ordered) > LIST_MAX:
-        files.append(f"... and {len(ordered) - LIST_MAX} more; Glob lists them.")
+    data = [shown(line)[:FACT_CHARS] for line in (
+        f"Package: {pkg.name} {pkg.version}", *(f"{k.capitalize()}: {v or '(none)'}" for k, v in fetched.facts.items()))]
+    files, room = [], LIST_CHARS
+    for stage, path, size in ordered[:LIST_MAX]:
+        files.append(shown(f"{stage} {path} {size}"))
+        room -= len(files[-1])
+        if room < 0:
+            files.pop()
+            break
+    if len(ordered) > len(files):
+        files.append(f"... and {len(ordered) - len(files)} more; Glob lists them.")
     lines = [f"Registry: {pkg.registry}. What the registry says of the package, as its publisher wrote it:",
-             review.fenced("\n".join(map(shown, data)))]
+             review.fenced("\n".join(data))]
     if fetched.parts:
         lines.append("The version has a built wheel and a source archive, under wheel/ and sdist/; a source file with the "
                      "same bytes as one of the wheel's is under wheel/ only. Code that is in one of them alone, or "
@@ -735,7 +856,7 @@ def prompt(pkg, fetched):
               "(links, devices, paths outside the package, over the cap).",
               f"Read each file of the stages {', '.join(RUNS_FIRST[:-1])} and {RUNS_FIRST[-1]}, the install ones whole: "
               "an answer given without that does not count.",
-              "Files in the order they run (stage, path, bytes):", review.fenced("\n".join(map(shown, files)))]
+              "Files in the order they run (stage, path, bytes):", review.fenced("\n".join(files))]
     return "\n".join(lines)
 
 

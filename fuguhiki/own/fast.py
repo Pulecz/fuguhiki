@@ -32,6 +32,7 @@ import dataclasses
 import datetime
 import fnmatch
 import hashlib
+import http.client
 import io
 import itertools
 import json
@@ -311,7 +312,7 @@ def fetch(url):
         if exc.code == 404 or go and exc.code == 410:
             return exc.code, None
         raise FastError(f"{url}: HTTP {exc.code}") from None
-    except (urllib.error.URLError, OSError, ValueError, RecursionError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, RecursionError) as exc:
         raise FastError(f"{url}: no answer ({exc})") from None
 
 
@@ -1015,12 +1016,18 @@ def lockfiles(top, env, base, paths, now, reg, slow=False):
                         f"`own fast --slow` once (about {needed} s, the answers are cached), then commit again")
     hits = _moved_files(top, env, base, paths)
     for item in work:
-        if item[1] == GO:
-            hits.extend(vet_go(item, now, reg))
-        elif item[0] == "added":
-            hits.extend(vet_added(item[1], item[2], item[3], now, reg))
-        else:
-            hits.extend(vet_changed(item[1], item[2], item[3], item[4], reg))
+        try:
+            if item[1] == GO:
+                hits.extend(vet_go(item, now, reg))
+            elif item[0] == "added":
+                hits.extend(vet_added(item[1], item[2], item[3], now, reg))
+            else:
+                hits.extend(vet_changed(item[1], item[2], item[3], item[4], reg))
+        except FastError:
+            raise
+        except Exception as exc:   # whatever a stranger wrote: the commit stops with the package's name (D-240)
+            raise FastError(f"{item[1]} {item[2]}: the name or the registry's answer has a shape that cannot be read "
+                            f"({type(exc).__name__})") from None
     return hits, notes
 
 

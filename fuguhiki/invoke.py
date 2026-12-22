@@ -242,7 +242,26 @@ def lines_read(events):
     return got
 
 
-def parse(stdout, model):
+KINDS = {"object": dict, "array": list, "string": str, "integer": int, "number": (int, float), "boolean": bool}
+
+
+def fits(value, schema):
+    """Whether a JSON value has the shape of `schema`, for the few words of JSON Schema the prompts here use. Only what is
+    `required` is looked at: an odd hint, which nobody has to give, costs no whole answer (D-118)."""
+    kind = schema.get("type")
+    if kind in KINDS and (not isinstance(value, KINDS[kind]) or isinstance(value, bool) and kind != "boolean"):
+        return False
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if isinstance(value, list):
+        return all(fits(item, schema.get("items", {})) for item in value)
+    if isinstance(value, dict):
+        parts = schema.get("properties", {})
+        return all(k in value and fits(value[k], parts.get(k, {})) for k in schema.get("required", ()))
+    return True
+
+
+def parse(stdout, model, schema=None):
     """Judge one call's stdout against the requested model (D-009, D-031, D-032, D-037).
 
     ERROR: not JSON, not an event array, no `result` event, the result is an error, no structured output, or the
@@ -251,7 +270,7 @@ def parse(stdout, model):
     """
     try:
         events = json.loads(stdout)
-    except (json.JSONDecodeError, ValueError):
+    except (ValueError, RecursionError):
         return Outcome(ERROR, reasons=["output is not JSON"])
     if not isinstance(events, list):
         return Outcome(ERROR, reasons=[f"output is a {type(events).__name__}, not the expected event array (D-009)"])
@@ -282,6 +301,8 @@ def parse(stdout, model):
     answer = result.get("structured_output")
     if answer is None:
         reasons.append("result has no structured_output")
+    elif not fits(answer, schema or {}):   # the CLI checks it too; every reader of an answer relies on it (D-240)
+        reasons.append("the answer does not have the shape that was asked for")
     if reasons:
         return Outcome(ERROR, reasons=reasons, billed_models=billed, cost_usd=cost, notices=notices, tokens=tokens,
                        tool_calls=calls, lines_read=lines, paths_read=paths)
@@ -347,6 +368,6 @@ def run(prompt, model, system_prompt, schema, timeout, claude="claude", tools=""
             # event on stdout, so the reason names the cause (journal 0067).
             tail = (stderr or "").strip().splitlines()[-1:] or [""]
             return _failed(stdout, model, f"claude exited {process.returncode}: {tail[0]}")
-        return parse(stdout, model)
+        return parse(stdout, model, schema)
     finally:
         cleanup.remove_tree(cwd)

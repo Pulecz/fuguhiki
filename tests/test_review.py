@@ -578,6 +578,12 @@ class Notes(Base):
                          [(MODEL, "review", "refuted", "the name is quoted")])
         self.assertEqual(self.st.review_coverage("demo"), {self.head: "OK"})
 
+    def test_hints_of_any_shape_are_counted_and_not_the_end(self):   # D-240
+        for hints, unknown in ((7, 0), ({"n": 1}, 0), ([{"n": [1], "verdict": "refuted"}, {"n": 1, "verdict": ["refuted"]}, 3], 3)):
+            with self.subTest(hints=hints):
+                counts = review.answer_hints(self.st, "demo", {1: self.floor_id}, {"hints": hints}, MODEL, "r", "s")
+                self.assertEqual((counts["unknown"], counts["unanswered"]), (unknown, 1))
+
     def test_annotate_keeps_the_newest_and_never_the_status(self):
         for i in range(store.MAX_NOTES + 5):
             self.st.annotate("demo", self.floor_id, {"verdict": "refuted", "n": i})

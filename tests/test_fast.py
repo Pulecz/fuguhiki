@@ -185,6 +185,17 @@ class Pass(unittest.TestCase):
     def blocking(self, result):
         return [h.key for h in result.blocked]
 
+    def test_an_odd_name_or_answer_stops_the_commit_and_says_which(self):   # D-240
+        self.stage("package-lock.json", json.dumps({"packages": {"node_modules/a": {"name": "\ud800", "version": "1.0.0"}}}))
+        with self.assertRaisesRegex(fast.FastError, "npm .*cannot be read"):
+            self.run_fast()
+        git(self.repo, "rm", "-qf", "package-lock.json")
+        self.stage("uv.lock", uv_lock("requests", "odd-one"))
+        for body in (["x"], {"releases": [7]}, {"releases": {"1.0": [7]}}, {"releases": {"1.0": [{"upload_time_iso_8601": "soon"}]}},
+                     {"releases": {"1.0": [{"upload_time_iso_8601": 7}]}}):
+            with self.subTest(body=body), self.assertRaisesRegex(fast.FastError, "pypi odd-one: .*cannot be read"):
+                self.run_fast(lambda url: (200, body))
+
     def test_clean_change_passes_without_a_lookup(self):
         self.stage("README", "toy 2\n")
         result, fake = self.run_fast()
