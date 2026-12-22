@@ -33,7 +33,9 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
   - `own fast` blocks a PyPI address with anything after the file's name, and names an npm archive taken from the disk.
 - The review of those found 4 more (T-149, D-237, journal 0186). What a user notices:
   - `own review --packages` says NOT READ for a tar with a header that npm and Python may read differently.
-  - It reads the PyPI file that `uv.lock` lists, not a better one for this machine that the lockfile leaves out.
+- The review of those found 6 in the last fix (T-150, D-238, journal 0187). What a user notices:
+  - `own review --packages` says NOT READ when `uv.lock` does not list the PyPI file that fits this machine best, or lists
+    a version twice, and for an npm package without a `package.json`.
 - An AUR package and a `fuguhiki` command: `pyproject.toml` builds the wheel (T-140, D-227).
 - fuguhiki runs without its author's other repositories beside it: `own fuzz` without bench_kit says that nobody was
   asked whether a benchmark holds the machine, and `own review` without llm_vibecoding_standard reviews a project's

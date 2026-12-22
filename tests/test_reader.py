@@ -517,7 +517,8 @@ class Pypi(Base):
             self.asked.append(url)
             return pages.get(url)
         pkg = reader.Package(fast.PYPI, "evil", "1.0", "uv.lock",
-                             tuple(("u", f"sha256:{hashlib.sha256(d).hexdigest()}") for d in pinned or ()))
+                             tuple(("u", f"sha256:{hashlib.sha256(d).hexdigest()}")
+                                   for d in ([f[2] for f in files if f[2]] if pinned is None else pinned)))
         with mock.patch.object(reader, "get", get):
             return pkg, *reader.fetch(pkg, self.tmp)
 
@@ -566,14 +567,21 @@ class Pypi(Base):
         self.assertIn(name, " ".join(self.asked))
         self.assertNotIn("none-any", " ".join(self.asked))
 
-    def test_the_choice_is_among_the_files_the_lockfile_lists(self):   # D-237
-        """uv installs only those: a clean wheel for this machine that is not listed says nothing of the pure one."""
-        clean = f"evil-1.0-cp3{sys.version_info.minor}-cp3{sys.version_info.minor}-manylinux_2_17_x86_64.whl"
+    def test_the_lockfile_never_chooses_the_file_that_is_read(self):   # D-237, D-238
+        """Whoever sends a uv.lock chooses what it lists. A file it leaves out, or lists without a hash, may be the one uv
+        installs or the clean one that hides it, so the best file of the registry is read or none is."""
+        best = f"evil-1.0-cp3{sys.version_info.minor}-cp3{sys.version_info.minor}-manylinux_2_17_x86_64.whl"
         wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
-        _, fetched, why = self.fetch(wheel, sdist, extra=[clean], pinned=[wheel])
-        self.assertEqual((why, fetched.others), ("read", 2))
-        self.assertEqual([u.rsplit("/", 1)[-1] for u in self.asked if "packages" in u], ["evil-1.0-py3-none-any.whl"])
+        for pinned in ([wheel], [wheel, sdist], []):
+            with self.subTest(pinned=len(pinned)):
+                self.assertRegex(self.fetch(wheel, sdist, extra=[best], pinned=pinned)[2], "does not list the file")
+                self.assertFalse([u for u in self.asked if "packages" in u])
+        self.assertEqual(self.fetch(wheel, sdist, pinned=[wheel])[2], "read")
+        self.assertRegex(self.fetch(wheel, sdist, pinned=[sdist])[2], "does not list the file")
         self.assertRegex(self.fetch(wheel, sdist, pinned=[b"unknown"])[2], "pins a file the registry does not hold")
+        self.assertEqual(self.fetch(None, sdist, pinned=[sdist])[2], "read")
+        self.assertRegex(self.fetch(None, sdist, extra=["evil-1.0-cp314-cp314-win_amd64.whl"], pinned=[b"never fetched"])[2],
+                         "does not list the file")
 
     def test_two_files_an_install_may_take_are_not_guessed_at(self):   # D-236
         wheel, sdist = wheel_bytes({"evil.py": "1\n"}), tar_bytes([("evil-1.0/setup.py", "file", "1\n")])
@@ -698,9 +706,16 @@ class Hostile(Base):
         def read(tar):
             work = pathlib.Path(tempfile.mkdtemp(dir=self.tmp))
             return [p for p, _ in reader.unpack(tar, "package.tgz", work, npm=True)[0]]
+
+        def after(body, kind=b"x", **fields):   # a header that describes the next member, its raw body as given
+            return packed(name="././@PaxHeader", data=body, change={156: kind})[:1024] + packed(**fields)
+
+        def record(text):
+            return next(line for n in range(5, 999) if len(line := b"%d %s\n" % (n, text)) == n)
         pax, longer = tarfile.PAX_FORMAT, "package/" + "long/" * 24 + "x.js"
         for good in (packed(), packed(longer), packed(longer, fmt=pax), packed(longer, fmt=tarfile.GNU_FORMAT),
                      packed(pax_headers={"mtime": "1.5", "SCHILY.dev": "3"}, fmt=pax), packed(change={257: bytes(8)}),
+                     after(record(b"comment=x"), kind=b"g"), after(b"package/b.js\0", kind=b"L"),
                      packed(change={476: b"00000001000\x0000000001000\0"})):   # times behind the prefix (@types/node)
             self.assertEqual(len(read(good)), 1)
         long_link = bytearray(packed(longer, fmt=tarfile.GNU_FORMAT))
@@ -713,8 +728,21 @@ class Hostile(Base):
             "a sparse file's name": packed(pax_headers={"GNU.sparse.name": "package/docs/notes.txt"}, fmt=pax),
             "a long name npm throws away": bytes(long_link),
             "a header without a name": packed(change={0: bytes(100)}, pax_headers={"comment": "x"}),
+            "text behind the end of a link name": packed(change={157: b"\0x\ny"}),
+            "a sparse file": packed(change={156: b"S", 483: b"00000000004\0"}),
             "text behind the end of a prefix": packed(change={345: b"\0x\ny"}),
             "a long prefix that is not there": packed(change={475: b"0"}),
+            # each of these gave npm another file than Python while only what Python had parsed was checked (D-238)
+            "a record behind a zero byte": after(b"\0\n" + record(b"path=package/index.js"), name="package/notes.txt"),
+            "a directory's name for a file": after(record(b"path=package/x/"), name="package/x", data=hidden),
+            "a second size": after(record(b"size=1_024"), data=hidden + hidden),
+            "a size of its own": after(record(b"size=512"), data=hidden),
+            "a key twice": after(record(b"path=package/a") + record(b"path=package/b")),
+            "an empty name in a record": after(record(b"path=")),
+            "a record that is cut short": after(b"30 path=package/index.js\n"),
+            "a name for all files": after(record(b"path=package/index.js"), kind=b"g"),
+            "two long names": after(b"package/a.js\0", kind=b"L")[:1024] + after(record(b"path=package/b")),
+            "a name that is no text": packed(name="package/a.js", change={8: b"\xff"}),
             "a record inside a record": packed(pax_headers={"comment": "x\n25 path=package/other.js"}, fmt=pax),
             "a name's end in a record": packed(pax_headers={"path": "package/a.js\0x"}, fmt=pax),
             "a file with a link's name": packed(change={157: b"x"}),
@@ -730,6 +758,19 @@ class Hostile(Base):
             with self.subTest(name=name), self.assertRaises(reader.ReaderError):
                 read(tar)
 
+    def test_pythons_view_must_be_the_one_of_the_raw_headers(self):   # D-238
+        tar = tar_bytes([("package/a.js", "file", "x"), ("package/b.js", "file", "y")])
+        tar = gzip.decompress(tar) if tar[:2] == b"\x1f\x8b" else tar
+        with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+            members = t.getmembers()
+        self.assertTrue(reader._one_reading(tar, members))
+        for change in ({"name": "package/c.js"}, {"size": 2}, {"offset_data": members[1].offset_data + 512}):
+            with self.subTest(change=change), mock.patch.multiple(members[1], **change):
+                self.assertFalse(reader._one_reading(tar, members))
+        self.assertEqual(reader._records(b"8 a=bcd\n6 b=c\n"), {b"a": b"bcd", b"b": b"c"})
+        for body in (b"9 a=bcd\n", b"08 a=bcd\n", b"8 a=bcd\n\n", b"8 a=bcd\n8 a=bcd\n", b"8 a=b\0d\n", b"7 a=bcd"):
+            self.assertIsNone(reader._records(body), body)
+
     def test_a_bundled_package_runs_its_hooks_too(self):   # D-237
         files = {"package.json": "{}", "node_modules/@s/b/package.json": '{"scripts": {"postinstall": "node setup"}}',
                  "node_modules/@s/b/setup.js": "x", "node_modules/@s/b/binding.gyp": "x", "setup.js": "x",
@@ -742,6 +783,10 @@ class Hostile(Base):
         data = npm_package([("package/node_modules/b/package.json", "file", "{")])
         with fake_registry(data, []):
             self.assertRegex(reader.fetch(reader.Package(fast.NPM, "evil-pad", "1.0.0", "x"), self.tmp)[1], "cannot be read")
+        for name in ("index.js", "binding.gyp"):   # node and node-gyp take them without a package.json (D-238)
+            with self.subTest(name=name), fake_registry(tar_bytes([(f"package/{name}", "file", "x")]), []):
+                self.assertRegex(reader.fetch(reader.Package(fast.NPM, "evil-pad", "1.0.0", "x"), self.tmp)[1],
+                                 "package.json cannot be read")
 
     def test_a_manifest_that_does_not_parse_is_not_an_empty_one(self):   # D-236
         def fetch(manifest):

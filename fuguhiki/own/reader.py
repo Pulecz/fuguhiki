@@ -239,7 +239,8 @@ def metadata(pkg):
     """{archives: [{url, filename, integrity | sha256, part}], facts, others} for the package's files, or None when that
     version is gone. From PyPI both the wheel an install here takes and the sdist are read: a payload in one of them
     only is invisible in the other (D-233). `others` counts the version's files that are not read; `tied` says that
-    two of them are as good for an install here, so which one it takes is not known (D-236)."""
+    two of them are as good for an install here, so which one it takes is not known (D-236). `installs` is the hash of
+    the file that an install here takes when it may take any of them (D-238)."""
     if pkg.registry == fast.NPM:
         body = _json(f"{fast.NPM_REGISTRY}{urllib.parse.quote(pkg.name, safe='@')}")
         meta = ((body or {}).get("versions") or {}).get(pkg.version)
@@ -256,9 +257,7 @@ def metadata(pkg):
                           "uploaded": str(times.get(pkg.version, "")), "first release": str(times.get("created", ""))}}
     quoted = urllib.parse.quote(pkg.name, safe="")
     body = _json(f"https://pypi.org/pypi/{quoted}/{urllib.parse.quote(pkg.version, safe='')}/json")
-    listed = [u for u in (body or {}).get("urls") or [] if isinstance(u, dict) and (u.get("digests") or {}).get("sha256")]
-    # uv installs only a file that the lockfile lists, so the choice is among those (D-237)
-    urls = [u for u in listed if f"sha256:{u['digests']['sha256']}" in pkg.pins] or listed
+    urls = [u for u in (body or {}).get("urls") or [] if isinstance(u, dict) and (u.get("digests") or {}).get("sha256")]
     sdists = [u for u in urls if u.get("packagetype") == "sdist"]
     wheels = sorted((u for u in urls if str(u.get("filename", "")).endswith(".whl")),
                     key=lambda u: (wheel_rank(str(u["filename"])) or (99,), str(u["filename"])))
@@ -272,7 +271,8 @@ def metadata(pkg):
     return {"archives": [{"url": u["url"], "filename": str(u["filename"]), "sha256": u["digests"]["sha256"],
                           "part": part if len(picked) > 1 else ""} for part, u in picked],
             "tied": len(best) == 2 and best[0] == best[1] or not best and len(sdists) > 1,
-            "others": len(listed) - len(picked), "known": {f"sha256:{u['digests']['sha256']}" for u in listed},
+            "others": len(urls) - len(picked), "known": {f"sha256:{u['digests']['sha256']}" for u in urls},
+            "installs": f"sha256:{(picked[0] if best else picked[-1])[1]['digests']['sha256']}",
             "facts": {"description": str(info.get("summary") or ""), "homepage": str(info.get("home_page") or ""),
                       "repository": json.dumps(info.get("project_urls") or {}, sort_keys=True),
                       "uploaded": str(picked[0][1].get("upload_time_iso_8601") or ""),
@@ -373,8 +373,8 @@ def _members(data, filename, npm=False):
         yield "(the rest of the archive)", "over the cap", 0, None
     elif tar.count(0, t.offset) != len(tar) - t.offset:
         raise ReaderError(f"{filename}: more data after the end of the archive (D-236)")
-    if not _one_reading(tar, t, members):
-        raise ReaderError(f"{filename}: another program may read this tar in another way (D-237)")
+    if not _one_reading(tar, members):
+        raise ReaderError(f"{filename}: another program may read this tar in another way (D-238)")
     named = {posixpath.normpath(info.name): info for info in members}
     for info in members:
         if info.isdir():
@@ -389,47 +389,62 @@ def _members(data, filename, npm=False):
 
 OCTAL = re.compile(rb" *[0-7]+[ \0]*")
 PREFIX = re.compile(rb"[^\0]*[\0 0-7]*")   # the first part of a name; some programs write two times behind it
-PAX_KEYS = {"path", "linkpath", "size", "mtime", "atime", "ctime", "uid", "gid", "uname", "gname", "comment"}
+RECORD = re.compile(rb"([1-9][0-9]{0,8}) ([^\0\n =]+)=([^\0\n]*)\n")   # its length, a key and a value
+RECORD_KEYS = {b"path", b"linkpath", b"mtime", b"atime", b"ctime", b"uid", b"gid", b"uname", b"gname", b"comment"}
 
 
-def _one_reading(tar, t, members):
+def _records(body):
+    """{key: value} of a record header, or None unless plain records fill it from end to end, each key once (D-238)."""
+    found, at = {}, 0
+    while at < len(body):
+        record = RECORD.match(body, at)
+        if not record or int(record[1]) != len(record[0]) or record[2] in found:
+            return None
+        found[record[2]] = record[3]
+        at = record.end()
+    return found
+
+
+def _one_reading(tar, members):
     """Whether npm, uv and pip see the members that Python's tarfile sees (D-237). A tar has several places for a name
     and for a size, and the programs differ in which one wins; one that takes a file for an empty entry reads the
-    file's bytes as the next headers. So each header must be plain: one place for each fact, a right checksum, nothing
-    behind the end of a text, no link name on a file and no bytes on anything else. Checked against npm's own tar code
-    on damaged archives (journal 0186)."""
-    if set(t.pax_headers) - {"comment"}:
-        return False
+    file's bytes as the next headers. So the raw headers are walked here from the first byte on, only plain ones are
+    taken, and each must give the name, the size and the place that Python gives (D-238). Checked against npm's own tar
+    code on damaged archives (journals 0186, 0187)."""
+    at = 0
     for info in members:
-        at, before = info.offset, b""
+        extra = {}
         while True:   # the headers that only describe the next one, then the member's own
             head = tar[at:at + 512]
             kind, size, total = head[156:157], head[124:136], head[148:156]
             if len(head) < 512 or not OCTAL.fullmatch(size) or not OCTAL.fullmatch(total) \
                     or sum(head) - sum(total) + 8 * 32 != int(total.strip(b" \0"), 8) \
-                    or any(b"\0" in head[a:b].rstrip(b"\0") for a, b in ((0, 100), (157, 257))) \
-                    or not head[0] or not PREFIX.fullmatch(head[345:500]) \
+                    or b"\0" in head[157:257].rstrip(b"\0") or not head[0] or not PREFIX.fullmatch(head[345:500]) \
                     or head[475] and b"\0" in head[345:475]:   # that byte tells npm of a prefix over 130 long
                 return False
             size = int(size.strip(b" \0"), 8)
+            body = at + 512
+            at = body + -(-size // 512) * 512
             if kind not in (b"x", b"g", b"L", b"K"):
                 break
-            if size > 1 << 20 or head[157] or kind in (b"L", b"K") \
-                    and b"\0" in tar[at + 512:at + 512 + size].rstrip(b"\0"):
+            text = tar[body:body + min(size, 1 << 20)]
+            if kind in (b"L", b"K"):
+                text = text.rstrip(b"\0")
+                records = None if b"\0" in text else {b"path" if kind == b"L" else b"linkpath": text}
+            else:
+                records = _records(text)
+            if size > 1 << 20 or head[157] or records is None or kind == b"g" and set(records) - {b"comment"} \
+                    or any(key not in RECORD_KEYS and not key.startswith((b"SCHILY.", b"LIBARCHIVE.")) for key in records):
                 return False
-            before += kind
-            at += 512 + -(-size // 512) * 512
-        pax = info.pax_headers
+            extra |= records
+        prefix = head[345:500].split(b"\0")[0]
+        name = extra.get(b"path") or prefix + b"/" * bool(prefix) + head[:100].rstrip(b"\0")
         file, link = kind in (b"0", b"\0") and not info.isdir(), kind in (b"1", b"2")
-        renamed = b"L" in before or "path" in pax
-        if before not in (b"", b"x", b"g", b"gx", b"L", b"K", b"LK", b"KL") or kind not in (
-                b"0", b"\0", b"1", b"2", b"3", b"4", b"5", b"6") \
-                or not link and (head[157] or b"K" in before or "linkpath" in pax) \
-                or not file and (size or info.size) or file and info.name.endswith("/") \
-                or head[345] and (renamed or head[257:265] != b"ustar\x0000") \
-                or any(key not in PAX_KEYS and not key.startswith(("SCHILY.", "LIBARCHIVE.")) or "\n" in value
-                       or "\0" in value for key, value in pax.items()) \
-                or any("\ud800" <= c <= "\udfff" for c in info.name):
+        if not file and not link and kind not in (b"\0", b"3", b"4", b"5", b"6") \
+                or not link and (head[157] or b"linkpath" in extra) \
+                or prefix and (b"path" in extra or head[257:265] != b"ustar\x0000") \
+                or file and name.endswith(b"/") or (info.size, info.offset_data) != (size, body) \
+                or (name if file else name.rstrip(b"/")) != info.name.encode(errors="replace"):
             return False
     return True
 
@@ -549,6 +564,8 @@ def fetch(pkg, work):
         return None, "the registry names a file on another host"
     if meta.get("tied"):
         return None, "two files of this version fit this machine equally well"
+    if pkg.registry == fast.PYPI and meta["installs"] not in pinned:
+        return None, "the lockfile does not list the file that fits this machine best, or it lists the version twice"
     tree = pathlib.Path(tempfile.mkdtemp(prefix="pkg-", dir=work))
     done, why = _fetch_into(tree, meta, pinned)
     if done is None:
@@ -641,7 +658,7 @@ def run_order(registry, tree, written, parts=()):
     `parts` are the top directories of a version's wheel and sdist when both are there."""
     sizes = dict(written)
     stage = {}
-    if registry == fast.NPM and "package.json" in sizes:
+    if registry == fast.NPM:   # one without a package.json raises: node and node-gyp run its files all the same (D-238)
         pkg, hooks = _manifest(tree)
         stage = {path: "install" for path in sizes if path in hooks}
         for manifest in [path for path in sizes if path == "package.json" or BUNDLED.fullmatch(path)]:

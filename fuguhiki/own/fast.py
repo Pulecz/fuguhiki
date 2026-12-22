@@ -451,8 +451,9 @@ def file_urls(registry, text):
 
 def locked_files(registry, text):
     """{(name, version): [(URL, hash)]} a lockfile pins for each npm or PyPI package: npm's `integrity`, uv's
-    `sha256:...` of each file."""
-    found = {}
+    `sha256:...` of each file. A PyPI version that is listed twice, from two sources, reads as none: which one uv
+    installs is not known here (D-238)."""
+    found, seen = {}, set()
     if registry == NPM:
         def add(name, pkg):
             if isinstance(pkg.get("integrity"), str):
@@ -462,9 +463,10 @@ def locked_files(registry, text):
         for pkg in _toml_packages(text):
             wheels = pkg.get("wheels") if isinstance(pkg.get("wheels"), list) else []
             files = [f for f in [pkg.get("sdist"), *wheels] if isinstance(f, dict) and isinstance(f.get("hash"), str)]
-            if files:
-                found[str(pkg.get("name")), str(pkg.get("version"))] = [(str(f.get("url")), f["hash"]) for f in files]
-    return found
+            key = str(pkg.get("name")), str(pkg.get("version"))
+            found[key] = [] if key in seen else [(str(f.get("url")), f["hash"]) for f in files]
+            seen.add(key)
+    return {key: files for key, files in found.items() if files}
 
 
 def _toml_packages(text):

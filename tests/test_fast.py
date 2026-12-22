@@ -429,6 +429,16 @@ class Pass(unittest.TestCase):
             "c": {"version": "file:packages/c", "resolved": "https://evil.example/c.tgz"}}})
         self.assertEqual(fast.packages(fast.NPM, text), ({}, {"a", "b", "c", "d"}))
 
+    def test_a_version_from_two_sources_pins_nothing(self):   # D-238
+        """The hash that one of them lists may be the clean file, while uv installs what the other lists."""
+        def table(source, digest):
+            return (f'[[package]]\nname = "a"\nversion = "1"\nsource = {{ registry = "{source}" }}\n'
+                    f'wheels = [{{ url = "u", hash = "sha256:{digest}" }}, {{ url = "no hash" }}]\n')
+        one, two = table("https://pypi.org/simple", "aa"), table("https://corp.example/simple", "bb")
+        self.assertEqual(fast.locked_files(fast.PYPI, one), {("a", "1"): [("u", "sha256:aa")]})
+        for text in (one + two, two + one, one + two + one):
+            self.assertEqual(fast.locked_files(fast.PYPI, text), {})
+
     def test_the_name_of_a_pypi_file_is_the_one_that_is_fetched(self):   # D-236
         def hits(url):
             lock = uv_lock("requests").rstrip("\n") + f'\nsdist = {{ url = "{url}", hash = "sha256:00" }}\n'
