@@ -7,20 +7,26 @@ fake, so no network."""
 import base64
 import contextlib
 import datetime
+import gc
 import hashlib
+import http.client
 import http.server
 import io
 import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import types
 import unittest
+import urllib.error
+import warnings
 import zipfile
 from unittest import mock
 
@@ -769,9 +775,9 @@ class Pass(unittest.TestCase):
         integrity = "sha512-" + base64.b64encode(hashlib.sha512(tgz).digest()).decode()
         replies = {fast.NAME_LISTS[fast.PYPI]: json.dumps({"last_update": "2026-10-01", "rows": [
                        {"project": f"Py_Pkg.{i}"} for i in range(1500)]}).encode(),
-                   fast.NAME_LISTS[fast.NPM]: json.dumps({"dist": {"tarball": "https://t/x.tgz",
+                   fast.NAME_LISTS[fast.NPM]: json.dumps({"dist": {"tarball": "https://registry.npmjs.org/x.tgz",
                                                                    "integrity": integrity}}).encode(),
-                   "https://t/x.tgz": tgz}
+                   "https://registry.npmjs.org/x.tgz": tgz}
         cache = self.tmp / "names"
         with mock.patch.object(fast, "_get", lambda url: replies[url]), mock.patch.object(fast, "_now", lambda: NOW):
             source = fast.fetch_lists(cache)
@@ -779,10 +785,15 @@ class Pass(unittest.TestCase):
         names, date = fast.name_list(cache, fast.PYPI)
         self.assertEqual((names[0], date), ("py-pkg-0", "2026-10-22"))   # PEP 503 names, in rank order
         self.assertEqual({p.stat().st_mode & 0o777 for p in next(cache.iterdir()).iterdir()}, {0o600})
-        replies["https://t/x.tgz"] = tgz[:-5]
+        replies["https://registry.npmjs.org/x.tgz"] = tgz[:-5]
         with mock.patch.object(fast, "_get", lambda url: replies[url]), \
                 self.assertRaisesRegex(fast.FastError, "integrity"):
             fast.fetch_lists(self.tmp / "other")
+        for where in ("file:///etc/hostname", "http://registry.npmjs.org/x.tgz", "https://registry.npmjs.org.evil.example/x", 5, None):
+            replies[fast.NAME_LISTS[fast.NPM]] = json.dumps({"dist": {"tarball": where, "integrity": integrity}}).encode()
+            with self.subTest(where=where), mock.patch.object(fast, "_get", lambda url: replies[url]), \
+                    self.assertRaisesRegex(fast.FastError, "not on npm's registry"):
+                fast.fetch_lists(self.tmp / "other")
         self.assertFalse((self.tmp / "other").exists())   # nothing is written before every check passed
 
     def test_fetch_datadog_keeps_only_a_whole_file(self):
@@ -808,6 +819,11 @@ class Pass(unittest.TestCase):
                 self.assertRaisesRegex(fast.FastError, "incomplete"):
             fast.fetch_datadog(cache)
         self.assertEqual(list(cache.iterdir()), [])   # nothing half-written is kept
+        for listing in (b"5", b"null", b"{}", b"[5]", b"[{\"name\": \"manifest.json\"}]"):
+            odd = {url: listing if "/contents/" in url else body for url, body in replies.items()}
+            with self.subTest(listing=listing), mock.patch.object(fast, "_get", lambda url: odd[url]), \
+                    self.assertRaisesRegex(fast.FastError, "no manifest.json listed"):
+                fast.fetch_datadog(cache)
 
     def test_cli_exit_codes_and_accept(self):
         st_root = self.tmp / "store"
@@ -956,7 +972,7 @@ class Pass(unittest.TestCase):
 
 
 class Answers(unittest.TestCase):
-    """D-252: what a registry answers has a limit in bytes and one in time, and counts only when it is whole."""
+    """D-252, D-253: what a registry answers has a limit in bytes and one in time, and counts only when it is whole."""
 
     def serve(self, body, says=None, chunked=False):
         class Here(http.server.BaseHTTPRequestHandler):
@@ -997,29 +1013,107 @@ class Answers(unittest.TestCase):
                     with self.assertRaisesRegex(fast.FastError, "no answer .*IncompleteRead"):
                         call(url)
 
-    def test_an_answer_in_drops_ends_on_time(self):
-        class Drops:
-            length, asked = None, 0
+    def raw(self, *answers):
+        """The URL of a server that gives each connection the next of `answers`, then waits for the reader to go."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
 
-            def read1(self, n):
-                self.asked += 1
-                return b" " if self.asked < 1000 else b""
+        def run():
+            for text in answers:
+                with contextlib.suppress(OSError), listener.accept()[0] as conn:
+                    conn.settimeout(20)
+                    while not conn.recv(65536).endswith(b"\r\n\r\n"):
+                        pass
+                    conn.sendall(text)
+                    conn.settimeout(1)   # a reader that waits for more is told that nothing comes
+                    conn.recv(1)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 20)
+        self.addCleanup(listener.shutdown, socket.SHUT_RDWR)   # wakes an accept() nobody came to
+        return f"http://127.0.0.1:{listener.getsockname()[1]}"
 
-            def read(self, n=-1):
-                raise AssertionError("waits until it has all of it")
-        ticks = iter(range(0, 100_000, 3))
-        drops = Drops()
-        with mock.patch.object(fast.time, "monotonic", lambda: next(ticks)), \
-                self.assertRaisesRegex(TimeoutError, "not whole after 120 s"):
-            fast.read_body(drops, 5000, 120)
-        self.assertEqual(drops.asked, 41)
+    def test_no_part_of_an_answer_outlives_the_clock(self):   # D-253
+        head = b"HTTP/1.1 200 OK\r\n"
+        chunked = head + b"Transfer-Encoding: chunked\r\n\r\n"
+        for part, text in (("status line", b"HTTP/1.1 2"), ("header", head + b"X-A: aaaa"), ("headers", head + b"X-A: a\r\n"),
+                           ("body", head + b"Content-Length: 9\r\n\r\n[1"), ("body without a length", head + b"\r\n[1"),
+                           ("size of a chunk", chunked + b"3;aaaa"), ("chunk", chunked + b"9\r\n[1"),
+                           ("end of a chunk", chunked + b"3\r\n[1]"), ("next chunk", chunked + b"3\r\n[1]\r\n"),
+                           ("line after the last chunk", chunked + b"3\r\n[1]\r\n0\r\nX-A: a"),
+                           ("lines after the last chunk", chunked + b"3\r\n[1]\r\n0\r\nX-A: a\r\n")):
+            for call, seconds in ((fast.fetch, 120), (fast._get, 300)):
+                with self.subTest(part=part, call=call.__name__):
+                    ticks = iter((0, seconds, seconds + 1))   # the start, the read that gets `text`, the one after it
+                    clock = types.SimpleNamespace(monotonic=lambda: next(ticks))
+                    url = self.raw(text)
+                    with mock.patch.object(fast, "time", clock), \
+                            self.assertRaisesRegex(fast.FastError, f"no answer .*not whole after {seconds} s"):
+                        call(url)
 
-    def test_every_download_has_the_limits(self):
+    def test_a_redirect_is_not_read_and_stays_where_it_is(self):   # D-253
+        def to(where):
+            return b"HTTP/1.1 302 Found\r\nContent-Length: 1000000000000\r\nLocation: %b\r\n\r\nxxx" % where.encode()
+        good = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n[1]"
+        self.assertEqual(fast.fetch(self.raw(to("/other"), good)), (200, [1]))
+        self.assertEqual(fast._get(self.raw(to("/other"), good)), b"[1]")
+        with mock.patch.object(fast, "ANSWER_SECONDS", 10):   # one clock for all of them
+            ticks = iter((0, 6, 12))
+            url = self.raw(to("/other"), good)
+            with mock.patch.object(fast, "time", types.SimpleNamespace(monotonic=lambda: next(ticks))), \
+                    self.assertRaisesRegex(fast.FastError, "not whole after 10 s"):
+                fast.fetch(url)
+        port = self.serve(b"[1]").rsplit(":", 1)[1]
+        for where in (f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"https://127.0.0.1:{port}", f"ftp://127.0.0.1:{port}",
+                      f"//127.0.0.1:{port}"):
+            with self.subTest(where=where):
+                for call in (fast.fetch, fast._get):
+                    with self.assertRaisesRegex(fast.FastError, "no answer .*a redirect to another host"):
+                        call(self.raw(to(where)))
+        with warnings.catch_warnings(record=True) as seen:   # an answer left open warns
+            warnings.simplefilter("always")
+            with self.assertRaisesRegex(fast.FastError, "HTTP 302"):   # in a circle
+                fast.fetch(self.raw(*[to("/x")] * 9))
+            gc.collect()
+        self.assertEqual([str(w.message) for w in seen], [])
+        for where in ("file:///etc/hostname", "data:,1"):
+            with self.subTest(where=where), self.assertRaisesRegex(fast.FastError, "HTTP 302"):
+                fast.fetch(self.raw(to(where)))
+        with self.assertRaisesRegex(urllib.error.URLError, "another host"):
+            fast.Redirects().check("https://a.example/x", "http://a.example/x")
+
+    def test_https_has_the_clock_too(self):
+        seen = []
+
+        def connect(connection):   # no TLS here: what counts is who reads the socket
+            connection.sock, other = socket.socketpair()
+            connection.sock.settimeout(1)
+            seen.append(other)
+        with mock.patch.object(http.client.HTTPSConnection, "connect", connect), mock.patch.object(fast, "ANSWER_SECONDS", -1), \
+                self.assertRaisesRegex(fast.FastError, "not whole after -1 s"):
+            fast.fetch("https://a.example/x")
+        with seen.pop() as other:
+            self.assertTrue(other.recv(9).startswith(b"GET /x"))
+
+    def test_every_download_goes_through_one_function(self):
         for file in (pathlib.Path(fast.__file__).parent.parent).rglob("*.py"):
             text = file.read_text()
-            self.assertEqual(text.count("as response:"), text.count(" read_body(response, ") + text.count(".read_body(response, ")
-                             - text.count("def read_body("), file.name)
-            self.assertNotIn("response.read(", text, file.name)
+            self.assertEqual(text.count("build_opener("), file.name == "fast.py", file.name)
+            for other in ("urlopen(", "HTTPSConnection(", "HTTPConnection(", "OpenerDirector", "urlretrieve"):
+                self.assertNotIn(other, text, file.name)
+
+
+class OddDates(unittest.TestCase):
+    def test_what_is_no_date_is_not_kept(self):   # it would stop every later commit with this package
+        for date in (5, "soon", ["2015-05-01"], {"a": 1}, "2015-05-01T00:00:00"):
+            for registry, body in ((fast.CRATES, {"crate": {"created_at": date}}),
+                                   (fast.NPM, {"time": {"created": date}, "versions": {"1.0": {}}}),
+                                   (fast.PYPI, {"releases": {"1.0": [{"upload_time_iso_8601": date}]}})):
+                with self.subTest(date=date, registry=registry):
+                    reg = fast.Registry(lambda url: (200, body), {}, sleep=lambda s: None)
+                    with self.assertRaises((TypeError, ValueError)):   # `lockfiles` names the package (D-240)
+                        reg.first_release(registry, "a")
+                    self.assertEqual(reg.cache, {})
 
 
 class GoSum(unittest.TestCase):

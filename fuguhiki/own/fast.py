@@ -45,6 +45,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -54,7 +55,7 @@ from fuguhiki import __version__, cleanup, gitrange
 from fuguhiki.own import floor
 
 MIN_AGE_DAYS = 14
-TIMEOUT = 5   # seconds for one read of the socket; ANSWER_SECONDS for an answer as a whole
+TIMEOUT = 5   # seconds for one read of the socket; ANSWER_SECONDS for an answer as a whole, its redirects included
 ANSWER_SECONDS = 120
 ANSWER_MAX = 64 * 1024 * 1024   # bytes; an npm packument carries every version's manifest
 CRATES_GAP = 1.0   # seconds between crates.io calls: its crawler policy (D-127)
@@ -81,7 +82,7 @@ MALICIOUS = {"Cargo.lock": ("crates.io", CRATES), "uv.lock": ("PyPI", PYPI), "pa
              "go.sum": ("Go", GO)}
 DATADOG = "DataDog/malicious-software-packages-dataset"
 DATADOG_DIRS = {"npm": NPM, "pypi": PYPI}   # the dataset's directory: registry (D-139, D-140)
-NAME_LISTS = {PYPI: "https://hugovk.github.io/top-pypi-packages/top-pypi-packages.min.json",
+NAME_LISTS = {PYPI: "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json",
               NPM: "https://registry.npmjs.org/npm-high-impact/1.13.0"}   # the top names (D-147)
 LOOKALIKE_PREFIXES = ("lib", "py", "python-", "node-", "js-")
 LOOKALIKE_SUFFIXES = ("-js", "js", "-py", "py", "-python", "-node", "-lib", "lib")
@@ -300,24 +301,89 @@ def shell(top, env, paths, scratch):
 
 # --- packages ------------------------------------------------------------------------------------------------------
 
-def read_body(response, limit, seconds):
-    """An answer's body, whole: more than `limit` bytes raise TooLarge, more than `seconds` a TimeoutError, and an answer
-    that ends early an IncompleteRead (D-252). The timeout of urllib is for one read of the socket, so an answer that
-    comes in drops would hold a commit for as long as it likes; `read1` reads the socket once and gives the clock a look."""
-    end, body = time.monotonic() + seconds, bytearray()   # one object, however small the drops are (D-248)
-    while part := response.read1(1 << 20):
-        body += part
-        if len(body) > limit:
-            raise TooLarge(f"more than {limit:,} bytes")
-        if time.monotonic() > end:
-            raise TimeoutError(f"not whole after {seconds} s")
-    if response.length:   # what Content-Length promised and did not come
-        raise http.client.IncompleteRead(bytes(body), response.length)
-    return bytes(body)
-
-
 class TooLarge(ValueError):
     """A registry's answer over its limit."""
+
+
+class _Clocked(io.RawIOBase):
+    """The bytes of one connection, and no read of them once `seconds` from `start` are over (D-253)."""
+
+    def __init__(self, sock, start, seconds):
+        super().__init__()
+        self.raw, self.start, self.seconds = sock.makefile("rb", buffering=0), start, seconds
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if time.monotonic() - self.start > self.seconds:
+            raise TimeoutError(f"not whole after {self.seconds} s")
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class _ClockedHTTP(urllib.request.HTTPSHandler, urllib.request.HTTPHandler):
+    """http.client reads the headers, the size of each chunk and the lines after the last one by itself, as many reads of
+    the socket as they take, so the clock is put under it: every byte of every answer comes through _Clocked."""
+
+    def __init__(self, seconds):
+        super().__init__()
+        self.start, self.seconds = time.monotonic(), seconds
+
+    def _connection(self, kind):
+        def connect(host, **options):
+            connection = kind(host, **options)
+            connection.response_class = self._response
+            return connection
+        return connect
+
+    def _response(self, sock, *args, **options):
+        reader = io.BufferedReader(_Clocked(sock, self.start, self.seconds))
+        return http.client.HTTPResponse(types.SimpleNamespace(makefile=lambda mode: reader), *args, **options)
+
+    def http_open(self, req):
+        return self.do_open(self._connection(http.client.HTTPConnection), req)
+
+    def https_open(self, req):
+        return self.do_open(self._connection(http.client.HTTPSConnection), req, context=self._context)
+
+
+class Redirects(urllib.request.HTTPRedirectHandler):
+    """A redirect stays on the scheme and host it came from, and its own body is not read: urllib reads all of it
+    before it goes on, however much that is (D-253)."""
+
+    def check(self, old, new):
+        if urllib.parse.urlsplit(new)[:2] != urllib.parse.urlsplit(old)[:2]:
+            raise urllib.error.URLError("a redirect to another host")
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.check(req.full_url, newurl)
+        fp.close()
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def answer(request, timeout, limit, seconds, redirects=Redirects):
+    """(status, body) of one GET; every download goes through here (D-252, D-253). More than `limit` bytes raise TooLarge,
+    an answer that ends early an IncompleteRead, and one that is not whole after `seconds` a TimeoutError, redirects
+    included: `timeout` is for one read of the socket, so an answer in drops would hold a commit for as long as it likes."""
+    opener = urllib.request.build_opener(_ClockedHTTP(seconds), redirects)
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        exc.close()   # its body is nothing anyone reads
+        raise
+    with response:
+        body = bytearray()   # one object, however small the drops are (D-248)
+        while part := response.read1(1 << 20):
+            body += part
+            if len(body) > limit:
+                raise TooLarge(f"more than {limit:,} bytes")
+        if response.length:   # what Content-Length promised and did not come
+            raise http.client.IncompleteRead(bytes(body), response.length)
+        return response.status, bytes(body)
 
 
 def fetch(url):
@@ -327,9 +393,8 @@ def fetch(url):
     request = urllib.request.Request(url, headers={"User-Agent": AGENT,
                                                    "Accept": "text/plain" if go else "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            body = read_body(response, ANSWER_MAX, ANSWER_SECONDS)
-            return response.status, body.decode("utf-8", "replace") if go else json.loads(body)
+        status, body = answer(request, TIMEOUT, ANSWER_MAX, ANSWER_SECONDS)
+        return status, body.decode("utf-8", "replace") if go else json.loads(body)
     except urllib.error.HTTPError as exc:
         if exc.code == 404 or go and exc.code == 410:
             return exc.code, None
@@ -645,6 +710,7 @@ class Registry:
                        for f in files or [] if f.get("upload_time_iso_8601")]
             first = min(uploads) if uploads else None
         if status != 404 and first:
+            _age_days(first, _now())   # what is no date raises here, before the cache keeps it for every later commit
             self.cache[key] = first
             return first
         return None
@@ -1120,8 +1186,7 @@ def npm_packages(text):
 def _get(url):
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return read_body(response, ANSWER_MAX, 300)
+        return answer(request, 60, ANSWER_MAX, 300)[1]
     except (urllib.error.URLError, http.client.HTTPException, OSError, TooLarge) as exc:
         raise FastError(f"{url}: no answer ({exc})") from None
 
@@ -1148,7 +1213,7 @@ def fetch_datadog(cache):
             try:
                 listing = json.loads(_get(f"{api}/contents/samples/{directory}?ref={sha}"))
                 entry = next(e for e in listing if e.get("name") == "manifest.json" and e.get("type") == "file")
-            except (json.JSONDecodeError, RecursionError, ValueError, StopIteration, AttributeError) as exc:
+            except (json.JSONDecodeError, RecursionError, ValueError, StopIteration, AttributeError, TypeError) as exc:
                 raise FastError(f"no manifest.json listed under samples/{directory}: {exc}") from None
             data = _get(f"https://raw.githubusercontent.com/{DATADOG}/{sha}/samples/{directory}/manifest.json")
             blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
@@ -1362,6 +1427,8 @@ def fetch_lists(cache):
         raise FastError(f"a top-name list's answer is unreadable: {exc}") from None
     if not all(isinstance(n, str) for n in pypi):
         raise FastError("hugovk's list holds a name that is not a string")
+    if not str(tarball).startswith(NPM_REGISTRY):   # `file:` is a URL too (D-253)
+        raise FastError(f"npm-high-impact: its tarball is not on npm's registry: {str(tarball)[:200]!r}")
     data = _get(tarball)
     algo, _, want = str(integrity).partition("-")
     if algo not in ("sha512", "sha384", "sha256") or \

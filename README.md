@@ -66,7 +66,7 @@ reports on the 6 commits without a plant, grouped by file and kind; each was rea
 - The set was made and the reports were read by Claude models too.
 - Claude Opus 5.6 reviewed the whole of fuguhiki before its first release and reported about 80 weaknesses, some
   of them twice. The reviews of the fixes reported 83 more. Each was fixed with a test, or declined with the
-  reason written in `DESIGN.md` (D-229 to D-252). Until then fuguhiki had only reviewed other projects.
+  reason written in `DESIGN.md` (D-229 to D-253). Until then fuguhiki had only reviewed other projects.
 - Not measured: every other model, Claude Sonnet 5.6 and Claude Haiku 5.5 among them. `--model` accepts them; nothing
   here says how well they review.
 

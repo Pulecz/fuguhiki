@@ -820,8 +820,12 @@ class Hostile(Base):
                     "https://pypi.org@evil.example/x", "https://127.0.0.1/x", "https://["):
             with self.subTest(url=url), self.assertRaisesRegex(reader.ReaderError, "not a registry"):
                 reader.get(url, 10)
+        asked = reader.urllib.request.Request("https://pypi.org/x")
         with self.assertRaisesRegex(reader.ReaderError, "redirect to"):
-            reader._SameHosts().redirect_request(None, None, 302, "", {}, "https://evil.example/x")
+            reader._SameHosts().redirect_request(asked, None, 302, "", {}, "https://evil.example/x")
+        body = io.BytesIO(b"x")
+        new = reader._SameHosts().redirect_request(asked, body, 302, "", {}, "https://files.pythonhosted.org/x")
+        self.assertEqual((new.full_url, body.closed), ("https://files.pythonhosted.org/x", True))   # not read (D-253)
 
     def test_a_small_archive_that_unpacks_without_end(self):
         with mock.patch.object(reader, "UNPACKED_MAX", 1 << 16):
@@ -1118,7 +1122,7 @@ class Odd(Base):
 
     def test_an_answer_of_the_registry_has_a_limit(self):   # D-192, D-252
         class Answer(io.BytesIO):
-            length = 0
+            length, status = 0, 200
         for body, limit, over in ((b"x" * 20, 20, False), (b"x" * 21, 20, True)):
             opener = mock.Mock()
             opener.open.return_value = Answer(body)
@@ -1128,10 +1132,10 @@ class Odd(Base):
                         reader.get("https://registry.npmjs.org/x", limit)
                 else:
                     self.assertEqual(reader.get("https://registry.npmjs.org/x", limit), body)
-        opener.open.return_value = Answer(b"x")
-        with mock.patch.object(reader.urllib.request, "build_opener", lambda *a: opener), \
-                mock.patch.object(reader, "ANSWER_SECONDS", -1), self.assertRaisesRegex(reader.NoAnswer, "TimeoutError"):
+        with mock.patch.object(fast, "answer", side_effect=TimeoutError) as answer, \
+                self.assertRaisesRegex(reader.NoAnswer, "TimeoutError"):
             reader.get("https://registry.npmjs.org/x", 20)
+        self.assertEqual(answer.call_args.args[1:], (60, 20, 300, reader._SameHosts))
 
     def test_a_package_decides_not_how_long_the_request_is(self):   # D-241
         with mock.patch.object(reader.urllib.request, "build_opener", mock.Mock(side_effect=AssertionError("asked"))):

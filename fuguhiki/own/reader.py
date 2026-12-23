@@ -50,7 +50,7 @@ LIST_CHARS = 40_000                   # and their length together: a path may ha
 FACT_CHARS = 1000                     # of each thing the registry says of a package: a description has no limit of its own
 URL_MAX = 2000                        # longer than any of a registry's; a server may drop a longer one without an answer
 TIMEOUT = 900
-NET_TIMEOUT = 60      # seconds for one read of the socket; ANSWER_SECONDS for an answer as a whole (D-252)
+NET_TIMEOUT = 60      # seconds for one read of the socket; ANSWER_SECONDS for an answer as a whole (D-252, D-253)
 ANSWER_SECONDS = 300
 QUOTE_MIN = 8                         # an evidence line shorter than this proves nothing
 AGENT = f"fuguhiki/{__version__} (added-package reader)"
@@ -248,11 +248,10 @@ def _registry_url(url):
     return parts.scheme == "https" and parts.netloc in HOSTS
 
 
-class _SameHosts(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _registry_url(newurl):
+class _SameHosts(fast.Redirects):
+    def check(self, old, new):
+        if not _registry_url(new):
             raise ReaderError("a redirect to another host (D-233)")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def get(url, limit):
@@ -265,8 +264,7 @@ def get(url, limit):
     host = urllib.parse.urlsplit(url).netloc   # the errors are printed, and the rest of the URL names a package (D-065)
     request = urllib.request.Request(url, headers={"User-Agent": AGENT})
     try:
-        with urllib.request.build_opener(_SameHosts).open(request, timeout=NET_TIMEOUT) as response:
-            return fast.read_body(response, limit, ANSWER_SECONDS)
+        return fast.answer(request, NET_TIMEOUT, limit, ANSWER_SECONDS, _SameHosts)[1]
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return None
