@@ -1,0 +1,11 @@
+format = 1
+fuguhiki = "0.5.14"
+date = "2026-12-23"
+project = "fuguhiki"
+commit = "cf971c5aed21dad79d03e6c4f15c866ee009f13b"
+floor = "actionlint 1.7.12-1, deno lint 2.9.9-2, eslint 10.17.0-1, gitleaks 8.30.1-1, osv-scanner 2.8.0-1, shellcheck 0.12.0-8, zizmor 1.33.1-1"
+review = "22 commits by range runs"
+fixed = 163
+accepted = 2
+open = 0
+mac = "487ae471258d66aa5e77b4a13c1a0e602ef96d1ffee707bf4be3dbecc2570823"
