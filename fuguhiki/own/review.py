@@ -194,9 +194,15 @@ def file_diff(repo, base, head, path, attr_source):
             "--no-renames"]
     out = _git(repo, *argv, base, head, "--", path, env=env)
     binary = BINARY.search(out)
-    if binary or NOW_RUNS.search(out):   # one NUL byte is enough for git to show nothing: what is text for the rest is shown
+    if binary or NEW_MODE.search(out):   # one NUL byte is enough for git to show nothing: what is text for the rest is shown
         old, new = (_side(repo, rev, path) for rev in (base, head))
-        if new is None or not _is_text(new) and not _runs(repo, head, path, new):
+        if new is None:
+            return None
+        # What a read of the whole tree leaves out is left out, and nothing else: `whole_files` counts by that (D-272).
+        if base != attr_source:
+            if file_diff(repo, attr_source, head, path, attr_source) is None:
+                return None
+        elif not _is_text(new) and not _runs(repo, head, path, new):
             return None
         # A binary that was replaced is not worth its bytes: then the file is shown as a new one. So is one that only got its
         # right to run: no read ever showed it, and git prints the two modes and nothing of what runs now (D-272).
@@ -209,7 +215,7 @@ def file_diff(repo, base, head, path, attr_source):
 
 
 BINARY = re.compile(rb"^Binary files .* differ$", re.M)
-NOW_RUNS = re.compile(rb"^new mode 100755$", re.M)   # git's own line: each line of a file has a sign in front
+NEW_MODE = re.compile(rb"^new mode \d+$", re.M)   # git's own line: each line of a file has a sign in front
 CONTROLS = re.compile(rb"([\x00-\x08\x0b\x0e-\x1a\x1c-\x1f\x7f])\1*")
 SAMPLE = 200_000
 PROGRAMS = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\0asm")
@@ -325,8 +331,10 @@ def range_diff(repo, base, head, only=()):
             left.spikes += name.startswith(SPIKES)
         elif reason:
             getattr(left, reason).append(name)
-        # what was left out at `base` (a licence that runs now) was never shown, so its change alone says too little (D-272)
-        elif (text := file_diff(repo, empty if _left_out(repo, base, name) else base, head, name, empty)) is None:
+        # What was left out at `base` (a licence that runs now) was never shown, so its change alone says too little (D-272).
+        # Where nothing is left of it, the change is all there is to show.
+        elif (text := file_diff(repo, empty if _left_out(repo, base, name) and _side(repo, head, name) is not None else base,
+                                head, name, empty)) is None:
             left.binaries.append(name)
         else:
             size += len(text.encode())

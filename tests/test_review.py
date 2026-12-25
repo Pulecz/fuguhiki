@@ -168,6 +168,41 @@ class NothingHidden(Base):
         self.assertNotIn("curl plain.example", text)
         self.assertEqual((left.unshown, left.binaries), ([], ["still"]))
 
+    def test_every_change_is_shown_or_named(self):
+        """D-272, for each kind of file turned into each other kind: a range shows what a read of its whole new side shows, all
+        of it when the old side was left out, and names the rest. One rule, asked in two ways."""
+        words = b"echo HERE\n"
+        kinds = {"text": b"echo " + words, "script": b"#!/bin/sh\n" + words, "padded": b"# " + bytes(5000) + b"\n" + words,
+                 "odd": b"\xca\xfe\xba\xbe\n# " + b"\1" * 500 + b"\n" + words,
+                 "program": b"\x7fELF\2\1\1" + bytes(5000) + b"\n" + words}
+        states = [None, *((kind, mode) for kind in kinds for mode in (0o644, 0o755))]
+        pairs = {f"{one}-{two}/{name}": (states[one], states[two]) for one in range(len(states)) for two in range(len(states))
+                 for name in ("tool", "LICENSE") if one != two}
+        repo = self.tmp / "every"
+        repo.mkdir()
+        git(self.tmp, "init", "-q", str(repo))
+        shas = []
+        for side in (0, 1):
+            for path, pair in pairs.items():
+                (repo / path).parent.mkdir(exist_ok=True)
+                (repo / path).unlink(missing_ok=True)
+                if pair[side]:
+                    (repo / path).write_bytes(kinds[pair[side][0]])
+                    (repo / path).chmod(pair[side][1])
+            shas.append(commit(repo, f"side {side}"))
+        before, after = (set(review.whole_files(repo, sha, review.tree_files(repo, sha))) for sha in shas)
+        self.assertTrue(before and after and len(after) < len(pairs))
+        sections, left = review.range_diff(repo, *shas)
+        shown, named = dict(sections), {*left.unshown, *left.binaries}
+        self.assertEqual(sorted([*shown, *named]), sorted(pairs))
+        for path, (_, new) in pairs.items():
+            with self.subTest(path, pair=pairs[path]):
+                self.assertEqual(path in shown, path in after if new else path not in named)
+                if path in shown:
+                    self.assertTrue(shown[path].strip())
+                    if new and path not in before:
+                        self.assertIn("echo HERE", shown[path])
+
     def test_code_is_never_a_binary(self):   # D-235
         repo, base, _ = make_repo(self.tmp / "second")
         (repo / "tool").write_bytes(bytes(range(256)) * 200)
@@ -411,6 +446,14 @@ class NotShown(Base):
         self.assertNotIn("echo shipped", text)
         self.assertIn("echo changed here", text)   # not in the standard: reviewed as code
         self.assertIn("scripts/commit-msg.sh", calls[0]["files"])
+
+    def test_a_shipped_copy_that_is_taken_away_is_shown(self):   # D-272
+        (self.repo / "standard.mk").unlink()
+        gone = commit(self.repo, "no checks any more")
+        with mock.patch.object(review, "STANDARD_REPO", self.standard):
+            sections, left = review.range_diff(self.repo, self.head, gone)
+        self.assertEqual(([name for name, _ in sections], left), (["standard.mk"], review.Left()))
+        self.assertIn("-\t@echo shipped", sections[0][1])
 
     def test_files_left_out_may_be_listed_unexamined(self):
         st = store.Store(self.tmp / "store")
