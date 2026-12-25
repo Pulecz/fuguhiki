@@ -1,7 +1,4 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
-  <img src="docs/logo.svg" alt="fuguhiki: a knife and a pufferfish" width="160">
-</picture>
+![fuguhiki: a knife and a pufferfish](docs/logo.svg)
 
 # fuguhiki
 
@@ -127,7 +124,7 @@ author's claims and runs in a sandbox, and a release stamp another tool can veri
 ## Feedback
 Tell us where it misses something or gets in the way, or send a change:
 https://github.com/Pulecz/fuguhiki/issues. `CONTRIBUTING.md` says what helps; no response time is promised. A security
-problem in fuguhiki itself never goes there: `SECURITY.md` names the private form.
+problem in fuguhiki itself goes there too, but privately, as `SECURITY.md` says.
 
 ## License
 GPL-3.0-or-later (`LICENSE`).

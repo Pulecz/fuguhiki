@@ -18,7 +18,7 @@ team, and every session costs money. Read this before you open anything.
 - One problem per issue: what you did, what happened, what you expected, the version (`pacman -Q fuguhiki`, or `git log -1
   --format=%h` in your clone), your Arch version, and `claude --version`.
 - Written with an LLM? Say so, and check that it is true before you send it.
-- A security problem in fuguhiki never goes into a public issue: `SECURITY.md` names the private form.
+- A security problem in fuguhiki never goes into a public issue: `SECURITY.md` names the private way.
 - Before a PR, claim the issue ("working on this"); one PR per issue.
 
 ## Pull requests: the baseline for everyone, human or agent

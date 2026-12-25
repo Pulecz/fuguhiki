@@ -8,8 +8,8 @@ A weakness in some other project that fuguhiki did not find is no security probl
 without details of anything that is not fixed yet; the other project gets the report.
 
 ## How to report
-Privately, with the form at https://git.pulec.foo/fuguhiki/issue-new.html: choose the private report. It is encrypted when it
-arrives and is never published. No account is needed. Please open no public issue for it.
+Privately, on GitHub: https://github.com/Pulecz/fuguhiki/security/advisories/new (the Security tab,
+"Report a vulnerability"). Please open no public issue for it.
 
 Include what you found, how to reproduce it (a commit, a file or a package that triggers it), and which version (`pacman -Q
 fuguhiki`, or `git log -1 --format=%h` in your clone).
