@@ -492,6 +492,13 @@ class Hostile(Base):
             row, kept = self.run_with(lambda tree: (self.artifacts(tree) / "crash-x").write_bytes(b"12345"))
         self.assertEqual((row["status"], kept), (fuzz.ERROR, []))
 
+    def test_a_directory_in_place_of_a_reproducer_is_refused_and_no_descriptor_stays_open(self):
+        before = len(os.listdir("/proc/self/fd"))
+        row, kept = self.run_with(lambda tree: (self.artifacts(tree) / "crash-x").mkdir())
+        self.assertEqual((row["status"], kept), (fuzz.ERROR, []))
+        self.assertIn("not a plain file", row["reasons"][0])
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
     def test_the_quoted_line_comes_from_the_tree_only(self):
         def swap(tree):
             (tree / "src" / "lib.rs").unlink()

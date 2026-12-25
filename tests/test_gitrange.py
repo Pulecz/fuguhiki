@@ -4,6 +4,7 @@ Every repo is built in a temp dir by git with the owner's config replaced, so no
 runs. Configured diff commands only `touch` a marker; each trap has a positive control that springs it with plain
 `git show`, so a quiet marker means the adapter avoided it, not that the trap was broken.
 """
+import ast
 import http.server
 import os
 import pathlib
@@ -15,6 +16,7 @@ import unittest
 from unittest import mock
 
 from fuguhiki import gitrange
+from fuguhiki.own import review
 
 ENV = {
     "HOME": os.environ["HOME"], "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
@@ -84,6 +86,42 @@ class Normal(Base):
         first = self.repo.commit({"b.txt": "1\n"}, "first")
         second = self.repo.commit({"b.txt": "2\n"}, "second")
         self.assertEqual([u.commit for u in gitrange.units(self.repo.path, self.base, second)], [first, second])
+
+
+class HiddenSubmodule(Base):
+    """D-270: `ignore = all` in the project's own .gitmodules takes a submodule out of what git prints."""
+
+    def test_a_moved_submodule_is_shown_although_the_project_hides_it(self):
+        ids = ("1" * 40, "2" * 40)
+        self.repo.commit({".gitmodules": "[submodule \"s\"]\n\tpath = s\n\tignore = all\n"})
+        for sha in ids:
+            git(self.repo.path, "update-index", "--add", "--cacheinfo", f"160000,{sha},s")
+            git(self.repo.path, "commit", "-q", "-m", "only the submodule")
+        head = git(self.repo.path, "rev-parse", "HEAD").decode().strip()
+        self.assertEqual(git(self.repo.path, "show", "--format=", "--patch", head), b"")       # the trap works
+        unit = gitrange.unit(self.repo.path, head)
+        self.assertIn(ids[1], "".join(unit.chunks))
+        self.assertEqual(review.changed_files(self.repo.path, f"{head}~1", head), ["s"])
+        sections, left = review.range_diff(self.repo.path, f"{head}~1", head)
+        self.assertEqual([name for name, _ in sections], ["s"])
+        self.assertIn(ids[1], sections[0][1])
+
+    def test_every_diff_names_the_option(self):
+        """One call without it is one way around the whole look, so the sources are read for it."""
+        asks, lacking = 0, []
+        root = pathlib.Path(__file__).resolve().parent.parent
+        for path in sorted([*(root / "fuguhiki").rglob("*.py"), *(root / "tools").glob("*.py")]):
+            for node in ast.walk(ast.parse(path.read_text())):
+                parts = getattr(node, "args", []) if isinstance(node, ast.Call) else getattr(node, "elts", [])
+                words = {p.value for p in parts if isinstance(p, ast.Constant)}
+                scanner = any(isinstance(p, ast.Name) and p.id == "scanner" for p in parts)      # another program's `diff`
+                if words & {"diff", "diff-tree", "diff-index", "diff-files"} and len(parts) > 2 and not scanner:
+                    asks += 1
+                    if "EVERY_PATH" not in ast.unparse(node):
+                        lacking.append(f"{path.name}:{node.lineno}")
+        self.assertEqual(lacking, [])
+        self.assertGreaterEqual(asks, 5)   # in the package; the lab has one more in its tools
+        self.assertIn(gitrange.EVERY_PATH, gitrange.SHOW_FLAGS)
 
 
 class Chunked(Base):

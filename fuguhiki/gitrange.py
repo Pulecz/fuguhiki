@@ -17,12 +17,16 @@ import tempfile
 CHUNK_BYTES = 128_000
 UNIT_BYTES = 1_000_000
 
+# A project's own .gitmodules can say `ignore = all` for a submodule, and then git leaves it out of every diff and says
+# nothing: a commit that leads it to other code looked empty (D-270). Every git diff, show and diff-tree gets this.
+EVERY_PATH = "--ignore-submodules=none"
+
 # The `git show` shape S5 passed (D-038). A merge is shown against git's own merge of its two parents (D-229): what the
 # merger did by hand, a target-branch fix left out included, which a combined diff never prints. git cannot do that for
 # three parents or more: those get the combined diff, and the unit says that it is not the whole story.
 SHOW_FLAGS = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--no-mailmap", "--no-show-signature", "--no-notes", "-M",
-    "--format=fuller", "--stat", "--patch",
+    "--format=fuller", "--stat", "--patch", EVERY_PATH,
 )
 REMERGE, COMBINED = "--diff-merges=remerge", "--diff-merges=dense-combined"
 OCTOPUS_NOTE = b"diff: warning: Skipping remerge-diff for octopus merges."

@@ -5,5 +5,5 @@ DESIGN.md is the source of truth; each module names the decisions it implements.
 """
 
 # Bumped when a change would invalidate cached review results (it is part of the cache key, T-012, D-053).
-__version__ = "0.5.14"
+__version__ = "0.5.15"
 

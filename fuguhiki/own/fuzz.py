@@ -116,7 +116,7 @@ def wait_free(marker, wait_min, sleep=time.sleep, clock=time.monotonic):
 
 def _own_file(tree, rel, limit):
     """The bytes of `rel` under `tree`, or None: the sandboxed code could write the tree, so a link anywhere in the
-    path, a path that leaves the tree, a device, a pipe and a file over `limit` are all refused (D-234)."""
+    path, a path that leaves the tree, a directory, a device, a pipe and a file over `limit` are all refused (D-234)."""
     parts = pkgtree.safe_path(rel)
     if parts is None:
         return None
@@ -125,9 +125,10 @@ def _own_file(tree, rel, limit):
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     except OSError:
         return None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):   # before fdopen, which raises on a directory and leaves fd open
+        os.close(fd)
+        return None
     with os.fdopen(fd, "rb") as file:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
         data = file.read(limit + 1)
     return data if len(data) <= limit else None
 

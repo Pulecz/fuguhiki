@@ -9,6 +9,7 @@ import argparse
 import codecs
 import collections
 import datetime
+import itertools
 import json
 import locale
 import pathlib
@@ -17,7 +18,7 @@ import time
 from urllib.parse import urlparse
 
 from fuguhiki import aurview, gitrange, invoke, packs, pkgtree, pr, prefilter, report, runner, sandbox
-from fuguhiki.own import fast, floor, fuzz, profile, reader, review, stamp, status, store, sweep
+from fuguhiki.own import check, fast, floor, fuzz, letter, profile, reader, review, stamp, status, store, sweep
 from fuguhiki.terminal import say
 
 
@@ -136,6 +137,28 @@ def main(argv=None):
     mk.add_argument("--as", dest="verdict", required=True, choices=store.VERDICTS, help="the project's answer")
     mk.add_argument("--reason", default="", help="the fix commit or 'later' for real; required for the others")
     mk.add_argument("--store", help="store directory (default: $XDG_STATE_HOME/fuguhiki/own)")
+    sh = own_sub.add_parser("show", help="a project's open findings, by kind and file, on the terminal (T-186, D-260)")
+    sh.add_argument("--profile", required=True, help="profile name in the store")
+    sh.add_argument("--full", action="store_true", help="also who could use it, the whole quote and the explanation")
+    sh.add_argument("--store", help="store directory (default: $XDG_STATE_HOME/fuguhiki/own)")
+    le = own_sub.add_parser("letter", help="a letter to a project about its open findings: its frame, or a check of it (T-184, D-265)")
+    le.add_argument("--profile", required=True, help="profile name in the store")
+    what = le.add_mutually_exclusive_group(required=True)
+    what.add_argument("--to", metavar="FILE", help="write the frame there, 0600: every open finding without its text; FILE must not exist")
+    what.add_argument("--check", metavar="FILE", help="compare a finished letter with the store")
+    le.add_argument("--store", help="store directory (default: $XDG_STATE_HOME/fuguhiki/own)")
+    ck = own_sub.add_parser("check", help="a second look at findings, by calls of their own that only read: REAL, WRONG or UNSURE "
+                            "(T-183, D-267)")
+    ck.add_argument("--profile", required=True, help="profile name in the store")
+    ck.add_argument("--id", dest="ids", action="append", default=[], metavar="ID", help="a finding to look at (repeatable; default: "
+                    "every open one of the reviewer without a second look)")
+    ck.add_argument("--pin", help="the commit to look at (default: for each finding the one it was found at)")
+    ck.add_argument("--model", required=True, help="full model id, e.g. claude-opus-5-6")
+    ck.add_argument("--timeout", type=int, default=900, help="per-call timeout in seconds")
+    ck.add_argument("--plan", action="store_true", help="print the calls and their size; call nothing")
+    ck.add_argument("--limit", type=int, metavar="N", help="stop before a call that could pass N new tokens in this run, or after two "
+                    "calls in a row that failed; a call under way is not cut (D-260)")
+    ck.add_argument("--store", help="store directory (default: $XDG_STATE_HOME/fuguhiki/own)")
     fl = own_sub.add_parser("floor", help="the deterministic scanners over a project at a pin (T-044)")
     fl.add_argument("--profile", required=True, help="profile name in the store")
     fl.add_argument("--pin", default="HEAD", help="commit to scan (default: HEAD of the profiled repo)")
@@ -145,15 +168,25 @@ def main(argv=None):
     span = rv.add_mutually_exclusive_group(required=True)
     span.add_argument("--range", dest="spec", help="base..head in the profiled repo")
     span.add_argument("--whole", action="store_true", help="the whole tree at --pin, covering every commit before it")
+    span.add_argument("--files", nargs="+", metavar="PATH",
+                      help="only these folders and files of the tree at --pin; covers no commit, so the gate does not count it "
+                           "(T-187, D-261)")
+    span.add_argument("--resume", metavar="RUN",
+                      help="go on with run RUN: only its calls that were never made or did not end OK, at its commit and on "
+                           "its model (T-171, D-256)")
     span.add_argument("--follow-up", dest="follow_up", metavar="RUN",
                       help="complete run RUN: one call per call of it that left files of the copy unread (T-111, D-207)")
     span.add_argument("--entry-points", dest="entry_points", action="store_true",
                       help="one call over the profile's entry points and the files of its sinks' call sites at --pin; "
                            "covers no commit (T-113, D-208, D-209)")
-    rv.add_argument("--pin", default="HEAD", help="with --whole or --entry-points: the commit to review (default: HEAD)")
+    rv.add_argument("--pin", default="HEAD", help="with --whole, --files or --entry-points: the commit to review (default: HEAD)")
+    rv.add_argument("--pack", choices=review.PACKS, help="with --files: ask this pack's question instead of the reviewer's. "
+                    "lost-data: how the code loses or damages a user's data with nobody attacking (T-188, D-262)")
     rv.add_argument("--model", required=True, help="full model id, e.g. claude-sonnet-5-5")
     rv.add_argument("--timeout", type=int, default=900, help="per-call timeout in seconds")
     rv.add_argument("--plan", action="store_true", help="print the calls and their size; call nothing")
+    rv.add_argument("--limit", type=int, metavar="N", help="with --range, --whole, --files or --resume: stop before a call that could pass "
+                    "N new tokens in this run, or after two calls in a row that failed; a call under way is not cut (D-260)")
     rv.add_argument("--packages", action="store_true", help="with --range: read the npm and PyPI packages the range's "
                     "lockfiles add, one call each, instead of the code review (D-195; by hand, never in the hook)")
     rv.add_argument("--store", help="store directory (default: $XDG_STATE_HOME/fuguhiki/own)")
@@ -214,7 +247,7 @@ def main(argv=None):
 
     # D-143: the billing path is read before any `claude` call and named once; a bad billing.toml stops here.
     if (args.command in ("audit", "pr")
-            or args.command == "own" and (args.own_command == "review" or args.own_command == "sweep" and args.review)):
+            or args.command == "own" and (args.own_command in ("review", "check") or args.own_command == "sweep" and args.review)):
         try:
             say(invoke.billing().line(), flush=True)
         except invoke.BillingError as exc:
@@ -320,25 +353,40 @@ def _floor_report(prof, done):
     return 0
 
 
-def _span(base, head):
+def _span(base, head, files=()):
+    if files:
+        return f"{len(files)} named path(s) at {head}"
     return f"whole tree at {head}" if base is None else f"{base}..{head}"
 
 
-def _review_plan(prof, base, head, st, model):
+def _to_read(call):
+    """What a call is told to read in the copy, by size (D-255): the figures measured on other calls do not know it."""
+    size = call["to_read"]
+    what = "made first, the entry points" if call.get("entry_points") else "them"
+    return f"{what}: {size / 1000:.0f} KB to read, ~{round(size / 1000 * review.TOKENS_PER_KB):,} tokens; " if size else ""
+
+
+def _call_line(i, call, system_prompt):
+    return (f"  call {i}: {len(call['files'])} file(s), diff {call['diff_bytes'] / 1000:.0f} KB, "
+            f"{len(call['over'])} too large to show; {_to_read(call)}prompt ~{review.prompt_tokens(call, system_prompt):,} tokens")
+
+
+def _review_plan(prof, base, head, st, model, files=(), pack=None):
     proto = review.prototype_of(prof)
     base_sha, head_sha = review.resolve_range(prof.repo, base, head)
-    calls, left = review.plan_calls(prof.repo, base_sha, head_sha, prof, st.findings(prof.name),
-                                    prototype=proto and proto[2])
-    system_prompt = review.load_pack(prof)[0]
-    say(f"{prof.name} {_span(base, head)}: {len(calls)} call(s); {len(left.lockfiles)} lockfile(s) left to the floor, "
+    calls, left = review.plan_calls(prof.repo, base_sha, head_sha, review.for_pack(prof, pack), review.hinted(st, prof, pack),
+                                    prototype=proto and proto[2], only=review.part_paths(prof.repo, head_sha, files))
+    system_prompt = review.load_pack(prof, pack)[0]
+    if pack:
+        say(f"pack {pack}: its own question, and findings that count like any other in the gate (D-262)")
+    say(f"{prof.name} {_span(base, head, files)}: {len(calls)} call(s); {len(left.lockfiles)} lockfile(s) left to the floor, "
         f"{left.claims} claim file(s) left out, {len(left.unshown)} licence or standard file(s) not shown")
     if left.spikes or left.binaries:
         say(f"  not reviewed: {left.spikes} file(s) under spikes/, {len(left.binaries)} binary file(s) (D-231)")
     if proto:
         say(f"  prototype: {proto[2]}, read-only beside the copy (D-116)")
     for i, call in enumerate(calls, 1):
-        say(f"  call {i}: {len(call['files'])} file(s), diff {call['diff_bytes'] / 1000:.0f} KB, "
-              f"{len(call['over'])} too large to show; prompt ~{review.prompt_tokens(call, system_prompt):,} tokens")
+        say(_call_line(i, call, system_prompt))
     say(f"  prompts ~{sum(review.prompt_tokens(c, system_prompt) for c in calls):,} tokens; "
           + review.size_line(review.measured(st, model, kind="whole-tree" if base is None else "range"),
                              len(calls), model))
@@ -359,8 +407,8 @@ def _without_diff(prompt):
 
 
 def _span_of(args):
-    """(base, head) from --whole / --pin or --range; None after printing why the range is malformed."""
-    if args.whole:
+    """(base, head) from --whole or --files with --pin, or from --range; None after printing why the range is malformed."""
+    if args.whole or args.files:
         return None, args.pin
     if ".." not in args.spec:
         say(f"fuguhiki: --range must be base..head, got {args.spec!r}", file=sys.stderr)
@@ -413,6 +461,85 @@ def _withheld(st, prof, row, indent="    "):
               f"{st.review_dir(prof.name) / row['raw']}")
 
 
+def _resume(args):
+    """`own review --resume RUN` (T-171, D-256): the calls a run that broke off still owes; output and exit code as
+    `own review`'s. With `--plan`, those calls and their size; nothing is called."""
+    if args.packages:
+        say("fuguhiki: --packages takes --range, not --resume", file=sys.stderr)
+        return 2
+    try:
+        st, prof = _profile_of(args)
+        if args.plan:
+            rows, todo, _ = review.resume_calls(st, prof, args.resume, args.model)
+            first, system_prompt = rows[0], review.load_pack(prof, review.pack_of(rows[0]))[0]
+            say(f"{prof.name} run {args.resume} ({review.span_of(first)}): "
+                f"{len(todo)} of {first['parts']} call(s) to make")
+            for part, call in todo:
+                say(_call_line(part, call, system_prompt))
+            say("  " + review.size_line(review.measured(st, args.model, kind=review.call_kind(dict(first, follow_up=False))),
+                                        len(todo), args.model))
+            return 0
+        lines = _Lines(st, prof, limit=args.limit)
+        rows = review.resume(st, prof, args.resume, args.model, timeout=args.timeout, progress=lines)
+    except (store.StoreError, profile.ProfileError, review.ReviewError, gitrange.GitError,
+            sandbox.SandboxError) as exc:
+        say(f"fuguhiki: {exc}", file=sys.stderr)
+        return 2
+    return _say_rows(prof, rows, f"run {args.resume}, {len(rows)} of {rows[0]['parts']} call(s) made", lines)
+
+
+class _Lines(review.Progress):
+    """A review's calls on the terminal, each when it ends, also into a file (T-186, D-260). The run's id comes first, so a
+    run that is stopped by hand can go on with `--resume`."""
+
+    def __init__(self, st, prof, what="call", limit=None):
+        super().__init__(limit)
+        self.st, self.prof, self.what, self.calls = st, prof, what, 0
+
+    def begins(self, run_id, calls):
+        self.calls = calls
+        say(f"run {run_id}: {calls} {self.what}(s) to make", flush=True)
+
+    def made(self, row):
+        what = "follow-up of call" if row.get("follow_up") else "call"
+        counts = ", ".join(f"{k} {v}" for k, v in (row.get("findings") or {}).items() if v) or "no finding"
+        answered = ", ".join(f"{k} {v}" for k, v in (row.get("hints") or {}).items() if v)
+        say(f"  {what} {row['part']}/{row['parts']}: {row['status']} {row['verdict'] or '-'}; {counts}; "
+            f"{'hints: ' + answered + '; ' if answered else ''}"
+            f"{row.get('tool_calls', 0)} tool calls, {row.get('reads_outside', 0)} outside the copy; "
+            f"{invoke.token_line(row.get('tokens'))}")
+        _withheld(self.st, self.prof, row)
+        sys.stdout.flush()
+
+
+def _total(rows):
+    total = None
+    for row in rows:
+        total = invoke.add_tokens(total, row.get("tokens"))
+    return invoke.token_line(total)
+
+
+def _say_rows(prof, rows, span, lines):
+    """The total of a review whose calls `lines` has told; 1 when one of them is not OK or calls are left to make."""
+    part = bool(rows[0].get("paths"))
+    say(f"{prof.name} {span}: {'covers no commit' if part else '%d commit(s)' % len(rows[0]['commits'])}; {_total(rows)}")
+    if lines.stopped:
+        say(f"stopped with {lines.calls - len(rows)} call(s) left: {lines.stopped}; `own review --profile {prof.name} --resume {rows[0]['run']} "
+            f"--model {rows[0]['model']}` makes the calls that are left", file=sys.stderr)
+        return 1
+    not_ok = [r for r in rows if r["status"] != invoke.OK]
+    if not_ok and part:
+        say(f"{len(not_ok)} call(s) not OK: `--resume {rows[0]['run']}` makes them again, `--follow-up` reads what one left unread",
+            file=sys.stderr)
+        return 1
+    if not_ok:
+        say(f"{len(not_ok)} call(s) not OK: the gate counts `review` as not run until `--resume {rows[0]['run']}` makes "
+            "them again, `--follow-up` reads what one left unread, or a later run covers these commits (D-059, D-109, "
+            "D-256)", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _follow_up(args):
     """`own review --follow-up RUN` (T-111, D-207): the calls that complete a run's unread files; counts, statuses and
     tokens out. With `--plan`, the files, their size, the prompt's instruction lines and the measured figure."""
@@ -423,9 +550,9 @@ def _follow_up(args):
         st, prof = _profile_of(args)
         if args.plan:
             rows, calls, _ = review.follow_up_plan(st, prof, args.follow_up, args.model)
-            system_prompt = review.load_pack(prof)[0]
             first = rows[0]
-            span = _span(None if first["whole"] else first["base"][:12], first["head"][:12])
+            system_prompt = review.load_pack(prof, review.pack_of(first))[0]
+            span = review.span_of(first)
             say(f"{prof.name} run {args.follow_up} ({span}, {len(first['commits'])} commit(s), {first['model']}): "
                   f"{len(calls)} follow-up call(s)")
             for call in calls:
@@ -438,20 +565,13 @@ def _follow_up(args):
             say("  " + review.size_line(review.measured(st, args.model, kind="follow-up"), len(calls),
                                           args.model))
             return 0
-        rows = review.follow_up(st, prof, args.follow_up, args.model, timeout=args.timeout)
+        rows = review.follow_up(st, prof, args.follow_up, args.model, timeout=args.timeout,
+                                progress=_Lines(st, prof, "follow-up call"))
     except (store.StoreError, profile.ProfileError, review.ReviewError, gitrange.GitError,
             sandbox.SandboxError) as exc:
         say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
-    total = None
-    for row in rows:
-        total = invoke.add_tokens(total, row.get("tokens"))
-        counts = ", ".join(f"{k} {v}" for k, v in (row.get("findings") or {}).items() if v) or "no finding"
-        say(f"  follow-up of call {row['part']}/{row['parts']}: {row['status']} {row['verdict'] or '-'}; {counts}; "
-              f"{row.get('tool_calls', 0)} tool calls, {row.get('reads_outside', 0)} outside the copy; "
-              f"{invoke.token_line(row.get('tokens'))}")
-        _withheld(st, prof, row)
-    say(f"{prof.name} run {args.follow_up}: {len(rows)} follow-up call(s); {invoke.token_line(total)}")
+    say(f"{prof.name} run {args.follow_up}: {len(rows)} follow-up call(s); {_total(rows)}")
     not_ok = [r for r in rows if r["status"] != invoke.OK]
     if not_ok:
         say(f"{len(not_ok)} follow-up call(s) not OK: the run's commits stay not OK in the gate (D-109, D-207)",
@@ -501,14 +621,21 @@ def _entry_points(args):
 
 
 def _review(args):
-    """`own review`: the reviewer over a range or a whole tree; counts, statuses and tokens out, never finding text
+    """`own review`: the reviewer over a range, a whole tree or a part of one; counts, statuses and tokens out, never finding text
     (D-065)."""
-    if args.follow_up or args.entry_points:
+    if args.limit is not None and (args.limit < 1 or args.plan or args.packages or args.follow_up or args.entry_points):
+        say("fuguhiki: --limit takes a number above 0, and --range, --whole, --files or --resume without --plan or --packages",
+            file=sys.stderr)
+        return 2
+    if args.pack and not args.files:
+        say("fuguhiki: --pack takes --files; a run of --resume or --follow-up keeps the pack it began with (D-262)", file=sys.stderr)
+        return 2
+    if args.follow_up or args.entry_points or args.resume:
         if not invoke.is_full_model_id(args.model):
             say(f"fuguhiki: --model must be a full id such as claude-sonnet-5-5, not {args.model!r}",
                   file=sys.stderr)
             return 2
-        return _follow_up(args) if args.follow_up else _entry_points(args)
+        return _follow_up(args) if args.follow_up else _resume(args) if args.resume else _entry_points(args)
     span = _span_of(args)
     if span is None:
         return 2
@@ -518,34 +645,19 @@ def _review(args):
         return 2
     if args.packages:
         return _packages(args, base, head)
-    rc = 0
     try:
         st, prof = _profile_of(args)
         if args.plan:
-            _review_plan(prof, base, head, st, args.model)
+            _review_plan(prof, base, head, st, args.model, args.files or (), args.pack)
             return 0
-        rows = review.run(st, prof, base, head, args.model, timeout=args.timeout)
+        lines = _Lines(st, prof, limit=args.limit)
+        rows = review.run(st, prof, base, head, args.model, timeout=args.timeout, progress=lines, files=args.files or (),
+                          pack=args.pack)
     except (store.StoreError, profile.ProfileError, review.ReviewError, gitrange.GitError,
             sandbox.SandboxError) as exc:
         say(f"fuguhiki: {exc}", file=sys.stderr)
         return 2
-    total = None
-    for row in rows:
-        total = invoke.add_tokens(total, row.get("tokens"))
-        counts = ", ".join(f"{k} {v}" for k, v in (row.get("findings") or {}).items() if v) or "no finding"
-        answered = ", ".join(f"{k} {v}" for k, v in (row.get("hints") or {}).items() if v)
-        say(f"  call {row['part']}/{row['parts']}: {row['status']} {row['verdict'] or '-'}; {counts}; "
-              f"{'hints: ' + answered + '; ' if answered else ''}"
-              f"{row.get('tool_calls', 0)} tool calls, {row.get('reads_outside', 0)} outside the copy; "
-              f"{invoke.token_line(row.get('tokens'))}")
-        _withheld(st, prof, row)
-    say(f"{prof.name} {_span(base, head)}: {len(rows[0]['commits'])} commit(s); {invoke.token_line(total)}")
-    not_ok = [r for r in rows if r["status"] != invoke.OK]
-    if not_ok:
-        say(f"{len(not_ok)} call(s) not OK: the gate counts `review` as not run until a later run covers these "
-              "commits (D-059, D-109)", file=sys.stderr)
-        rc = 1
-    return rc
+    return _say_rows(prof, rows, _span(base, head, args.files or ()), lines)
 
 
 def _reader_notes(notes):
@@ -866,6 +978,12 @@ def _own(args):
         return _stamp(args)
     if args.own_command == "mark":
         return _mark(args)
+    if args.own_command == "show":
+        return _show(args)
+    if args.own_command == "check":
+        return _check(args)
+    if args.own_command == "letter":
+        return _letter(args)
     try:
         st = store.Store(args.store or store.default_root())
         data = status.status(st)
@@ -884,6 +1002,113 @@ def _own(args):
         real = sum(p["answers"]["real"] for p in data["projects"])
         say(f"answers from the projects (D-154): {real} real of {answers}")
     return 0
+
+
+def _show(args):
+    """`own show`: a project's open findings with their text, for the terminal of whoever fixes them (D-260). The text is a
+    stranger's: every line goes through `terminal.say`. The worst kind first, in it file by file."""
+    try:
+        st, prof = _profile_of(args)
+        rows = [row for row in st.findings(prof.name) if row["status"] == "open"]
+    except (store.StoreError, profile.ProfileError) as exc:
+        say(f"fuguhiki: {exc}", file=sys.stderr)
+        return 2
+    kinds = collections.defaultdict(list)
+    for row in rows:
+        kinds[(row.get("detail") or {}).get("category") or row["check"]].append(row)
+    counts = collections.Counter(row["severity"] for row in rows)
+    say(f"{prof.name}: {len(rows)} open" + (f" ({', '.join(f'{s} {counts[s]}' for s in reversed(store.SEVERITIES) if counts[s])}) in "
+                                            f"{len(kinds)} kind(s)" if rows else ""))
+    worst = store.SEVERITIES.index
+    for kind, of_kind in sorted(kinds.items(), key=lambda item: (-max(worst(r["severity"]) for r in item[1]), -len(item[1]), item[0])):
+        say("", f"{kind}: {len(of_kind)}")
+        for file, of_file in itertools.groupby(sorted(of_kind, key=lambda r: (r["file"], -worst(r["severity"]), r["id"])),
+                                               key=lambda r: r["file"]):
+            say(f"  {file}")
+            for row in of_file:
+                _show_one(row, args.full)
+    return 0
+
+
+def _show_one(row, full):
+    detail = row.get("detail") or {}
+    quote = row["lines"] if full else [row["lines"][0] if len(row["lines"][0]) <= 100 else row["lines"][0][:97] + "..."]
+    say(f"    {row['id']} {row['severity']:<8} {quote[0]}", *(" " * 30 + line for line in quote[1:]))
+    if row.get("verdict"):
+        say(f"      answered {row['verdict']}: {row.get('verdict_reason') or 'no reason given'}")
+    for note in check.notes(row)[-1:]:   # the newest second look (D-267)
+        worth = f" {note['severity']}" if note["verdict"] == check.REAL else ""
+        say(f"      second look: {note['verdict']}{worth}" + (f" at {note['head'][:12]}" if note["head"] else ""))
+        if full:
+            say(f"        {note['file']}: {note['line']}", f"        {note['reason']}")
+    if full:
+        if detail.get("attacker"):
+            say(f"      attacker: {detail['attacker']}")
+        say(*("      " + line for line in str(detail.get("explanation") or "").splitlines()), "")
+
+
+class _Checked(_Lines):
+    def made(self, row):
+        counts = collections.Counter(row["answers"].values())
+        say(f"  call {row['part']}/{row['parts']}: {row['status']}; "
+            f"{', '.join(f'{a} {counts[a]}' for a in (check.REAL, check.WRONG, check.UNSURE) if counts[a])}; "
+            f"{row['tool_calls']} tool calls, {row['reads_outside']} outside the copy; {invoke.token_line(row['tokens'])}")
+        sys.stdout.flush()
+
+
+def _check(args):
+    """`own check`: a second look at findings (T-183, D-267). Ids, answers and counts out, never finding text; `own show`
+    has the reasons. 0 when every call ended well, 1 when one did not or findings are left, 2 when it could not start."""
+    try:
+        st, prof = _profile_of(args)
+        if args.plan:
+            parts, moved = check.plan(st, prof, args.ids, args.pin)
+            system_prompt = check.load_pack(prof)[0]
+            say(f"{prof.name}: {len(parts)} call(s) over {sum(len(p.rows) for p in parts)} finding(s); {len(moved)} UNSURE without a call")
+            for i, part in enumerate(parts, 1):
+                say(f"  call {i}: {len(part.rows)} finding(s) at {part.head[:12]}; prompt "
+                    f"~{review.prompt_tokens({'prompt': part.prompt}, system_prompt):,} tokens")
+            measured = review.measured(st, args.model, log=check.LOG) or review.measured(st, args.model)
+            say("  " + review.size_line(measured, len(parts), args.model))
+            return 0
+        lines = _Checked(st, prof, limit=args.limit)
+        rows, moved = check.run(st, prof, args.model, args.ids, args.pin, timeout=args.timeout, progress=lines)
+    except (store.StoreError, profile.ProfileError, review.ReviewError, check.CheckError, gitrange.GitError,
+            sandbox.SandboxError) as exc:
+        say(f"fuguhiki: {exc}", file=sys.stderr)
+        return 2
+    for row in rows:
+        say(*(f"  {fid} {answer}" for fid, answer in row["answers"].items()))
+    say(*(f"  {row['id']} {check.UNSURE}: {why}" for row, why in moved))
+    say(f"{prof.name}: {sum(len(row['answers']) for row in rows) + len(moved)} finding(s) answered; {_total(rows)}")
+    if lines.stopped:
+        say(f"stopped with {lines.calls - len(rows)} call(s) left: {lines.stopped}", file=sys.stderr)
+    return 1 if lines.stopped or any(row["status"] != invoke.OK for row in rows) else 0
+
+
+def _letter(args):
+    """`own letter`: the frame of a letter from the store, or a finished one compared with it (D-265). Ids and counts out,
+    never finding text."""
+    try:
+        st, prof = _profile_of(args)
+        rows = st.findings(prof.name)
+        if args.to:
+            letter.write(args.to, letter.frame(prof.name, rows, datetime.date.today().isoformat(), args.to))
+            say(f"{args.to}: {len(letter.opened(rows))} open finding(s) of {prof.name} listed; fill in the marked places, then `--check` it")
+            return 0
+        text = pathlib.Path(args.check).read_text(encoding="utf-8")
+    except (store.StoreError, profile.ProfileError, letter.LetterError, OSError, UnicodeDecodeError) as exc:
+        say(f"fuguhiki: {exc}", file=sys.stderr)
+        return 2
+    lacks, closed, empty = letter.check(text, rows)
+    for ids, why in ((lacks, "open and not in the letter"), (closed, "note: in the letter and not open")):
+        if ids:
+            say(f"{why}: {', '.join(ids)}")
+    if empty:
+        say(f"{empty} marked place(s) not filled in")
+    count = len(letter.opened(rows))
+    say(f"{args.check}: {count - len(lacks)} of {count} open finding(s) of {prof.name} named")
+    return 1 if lacks or empty else 0   # a letter may say of a closed one that it is closed
 
 
 def _mark(args):

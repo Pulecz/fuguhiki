@@ -46,6 +46,25 @@ class LoadNai(unittest.TestCase):
         self.assertNotEqual(packs.pack_hash(self.pack), packs.pack_hash(other))
 
 
+class LostData(unittest.TestCase):
+    def read(self, name):
+        directory = packs.PACKS_DIR / name
+        return (directory / "system_prompt.md").read_text(), json.loads((directory / "schema.json").read_text())
+
+    def test_it_answers_in_the_shape_of_own_without_an_attacker(self):   # D-262: the store and the judge read one shape
+        prompt, schema = self.read("lost-data")
+        own = self.read("own")[1]
+        items, own_items = (s["properties"]["findings"]["items"] for s in (schema, own))
+        kinds = items["properties"]["category"].pop("enum")
+        own_items["properties"]["category"].pop("enum")
+        own_items["properties"].pop("attacker")
+        own_items["required"].remove("attacker")
+        self.assertEqual(schema, own)
+        self.assertEqual(re.findall(r"(?m)^- ([A-Z]+): ", prompt)[:len(kinds)], kinds)
+        self.assertTrue(prompt.isascii())
+        self.assertIn("an answer given for all items that also reaches something this run made itself", prompt)   # D-264
+
+
 class Missing(unittest.TestCase):
     def test_unknown_pack_raises(self):
         with self.assertRaises(FileNotFoundError):

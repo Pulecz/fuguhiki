@@ -8,10 +8,14 @@ project commits it alone as `.auditer-stamp`; `verify` reads it from the repo's 
 store's copy, and lets later commits touch only the stamp and `.release-check`, the rulings that release-check (the
 `release/` folder of llm_slop_rules) reads.
 """
+import collections
+import dataclasses
 import datetime
 import hashlib
 import hmac
+import itertools
 import os
+import pathlib
 import secrets
 import subprocess
 import tomllib
@@ -35,6 +39,99 @@ def _git(repo, *args):
                           stdin=subprocess.DEVNULL, check=False)
 
 
+def _unread_bases(st, prof):
+    """{run: its old commit}, for each range review on the release model that starts from another history and whose old
+    commit was not read itself (D-257). Such a run lists every commit of the new history as covered, and the reviewer
+    saw only what differs from the old one."""
+    apart = {r["run"]: r["base"] for r in st.reviews(prof.name)
+             if r.get("model") == RELEASE_MODEL and r.get("base") and not r.get("whole")}
+    ends = {r["run"]: r["head"] for r in st.reviews(prof.name) if r["run"] in apart}
+    apart = {run: base for run, base in apart.items()
+             if _git(prof.repo, "merge-base", "--is-ancestor", base, ends[run]).returncode != 0}
+    while apart:   # a history can be rewritten twice: a base read by way of another read base counts too
+        coverage = st.review_coverage(prof.name, model=RELEASE_MODEL, unread=apart)
+        still = {run: base for run, base in apart.items() if not _read(prof.repo, base, coverage)}
+        if len(still) == len(apart):
+            break
+        apart = still
+    return apart
+
+
+def _read(repo, commit, coverage):
+    """Is `commit` in the repo, and it and every commit before it covered OK?"""
+    listed = _git(repo, "rev-list", "--end-of-options", commit)
+    return listed.returncode == 0 and all(coverage.get(c) == "OK" for c in listed.stdout.decode().split())
+
+
+@dataclasses.dataclass
+class Parts:
+    """What the reads of a project in parts come to, for the tree at a pin."""
+    runs: int       # the runs over named files that count
+    ranges: int     # the runs over ranges that count
+    held: list      # the files that were shown as they are at the pin
+    unheld: list    # those a whole read would show and no read held at all
+    changed: list   # those that were read and are different now
+    since: list     # the commits at which those were read, the oldest first
+    broken: dict    # {run: status} of the runs without a full answer over files that are still to be read
+
+    def complete(self):
+        return not self.unheld and not self.changed
+
+
+def in_parts(st, prof, sha):
+    """The tree at `sha` against all that the reviewer on the release model was shown, file by file (T-189, D-261), or None
+    when no run was over named files. A whole read and a part show a file as it is at their commit. A range shows what differs
+    between its two commits, so its new side is read where the old one was read, or was not there. Counting commits instead
+    would pass a file that was read after a line was taken out of it and before the line came back."""
+    runs = {}
+    for row in st.reviews(prof.name):
+        if row.get("model") == RELEASE_MODEL and review.pack_of(row) is None:
+            runs.setdefault(row["run"], []).append(row)
+    if not any(rows[0].get("paths") for rows in runs.values()):
+        return None
+    count, read, ranges, broken, at = 0, set(), [], {}, {}   # read: (path, entry); at: {path: (commit, entry)}
+    for run, rows in runs.items():
+        first, status = rows[0], store.run_status(rows)
+        paths, tree = first.get("paths"), review.tree_files(prof.repo, first["head"])
+        if paths:
+            files = {(path, entry) for path, entry in (tree or {}).items() if review.under(path, paths)}
+            if status == "OK" and tree is not None:
+                count, read = count + 1, read | files
+                at |= {path: (first["head"], entry) for path, entry in files}
+            else:   # a later read that failed takes back an earlier one, as with commits
+                read -= files
+                at = {path: (head, entry) for path, (head, entry) in at.items() if (path, entry) not in files}
+                broken[run] = status if tree is not None else "its commit is not in this repository", paths
+        elif status == "OK" and tree is not None:
+            if first.get("whole"):
+                read |= set(tree.items())
+                at |= {path: (first["head"], entry) for path, entry in tree.items()}
+            elif (old := review.tree_files(prof.repo, first["base"]) if first.get("base") else None) is not None:
+                ranges.append((old, tree))
+    size = -1
+    while size < len(read):   # a range can start where another one ended
+        size = len(read)
+        for old, new in ranges:
+            read |= {(path, entry) for path, entry in new.items() if path not in old or (path, old[path]) in read}
+    here = review.tree_files(prof.repo, sha)
+    held = [path for path, entry in here.items() if (path, entry) in read]
+    rest = review.whole_files(prof.repo, sha, [path for path, entry in here.items() if (path, entry) not in read])
+    changed, order = [path for path in rest if path in at], review.covered(prof.repo, None, sha)
+    since = sorted({at[path][0] for path in changed}, key=lambda head: order.index(head) if head in order else -1)
+    broken = {run: why for run, (why, paths) in broken.items() if any(review.under(path, paths) for path in rest)}
+    return Parts(count, len(ranges), held, [path for path in rest if path not in at], changed, since, broken)
+
+
+def by_folder(unheld, held):
+    """`unheld` as the names to give to `own review --files`: a folder of which nothing was read stands for its files."""
+    begun = {str(folder) for path in held for folder in pathlib.PurePosixPath(path).parents}
+    names = collections.Counter()
+    for path in unheld:
+        above = [str(folder) for folder in reversed(pathlib.PurePosixPath(path).parents) if str(folder) != "."]
+        names[next((folder for folder in above if folder not in begun), path)] += 1
+    return [review.shown(name) + (f" ({n} files)" if n > 1 else "") for name, n in sorted(names.items())]
+
+
 def gate(st, prof, pin):
     """(commit, unmet, facts): the pin as a full id, every condition not met (empty when the gate passes), and the
     counts the stamp carries."""
@@ -53,15 +150,37 @@ def gate(st, prof, pin):
             unmet.append(f"{count} file(s) or page(s) of the tree not scanned: {why}")
     commits = review.covered(prof.repo, None, sha)
     reviewed = st.review_coverage(prof.name)
-    coverage = st.review_coverage(prof.name, model=RELEASE_MODEL)
+    unread = _unread_bases(st, prof)
+    coverage = st.review_coverage(prof.name, model=RELEASE_MODEL, unread=unread)
+    claimed = st.review_coverage(prof.name, model=RELEASE_MODEL)
     missing = [c for c in commits if c not in reviewed]
-    other = [c for c in commits if c in reviewed and c not in coverage]
+    other = [c for c in commits if c in reviewed and c not in claimed]
+    apart = [c for c in commits if c in claimed and c not in coverage]
     not_ok = [c for c in commits if coverage.get(c, "OK") != "OK"]
+    parts = in_parts(st, prof, sha) if missing or other or apart else None
+    if parts and parts.complete():
+        missing = other = apart = []
     if missing:
         unmet.append(f"{len(missing)} of {len(commits)} commit(s) never reviewed: run `own review --whole --pin`")
     if other:
         unmet.append(f"{len(other)} of {len(commits)} commit(s) not reviewed on {RELEASE_MODEL} (D-228): run "
                      f"`own review --whole --pin --model {RELEASE_MODEL}`")
+    if apart:
+        bases = ", ".join(sorted({base[:12] for base in unread.values()}))
+        unmet.append(f"{len(apart)} of {len(commits)} commit(s) read only as the difference to another history, whose "
+                     f"commit was not read itself or is not in this repository ({bases}): run `own review --whole "
+                     f"--pin` (D-257)")
+    if parts and not parts.complete():
+        unmet.append(f"or go on in parts (D-261), {parts.runs} read so far:")
+        if parts.unheld:
+            unmet.append(f"  {len(parts.unheld)} file(s) that no part held, by the names `own review --files` takes: "
+                         + ", ".join(by_folder(parts.unheld, parts.held + parts.changed)))
+        if parts.changed:
+            ends = [head[:12] for head in (*parts.since, sha)]
+            unmet.append(f"  {len(parts.changed)} file(s) changed after they were read: `own review --range` for "
+                         + ", ".join(f"{old}..{new}" for old, new in itertools.pairwise(ends)))
+        unmet += [f"  the part read by {run} does not count: {status}; `own review --resume {run}` goes on with it"
+                  for run, status in parts.broken.items()]
     if not_ok:
         unmet.append(f"{len(not_ok)} commit(s) whose latest review is not OK")
     rows = st.findings(prof.name)
@@ -70,20 +189,22 @@ def gate(st, prof, pin):
         counts = ", ".join(f"{s} {n}" for s, n in open_by.items() if n)
         unmet.append(f"open findings: {counts}; each is fixed or accepted with a written reason (D-113)")
     tools = ", ".join(f"{t} {c.get('version')}" for t, c in sorted(sweep.get("checks", {}).items()))
-    facts = {"floor": tools, "review": _review_fact(st, prof.name, sha, len(commits)),
+    facts = {"floor": tools, "review": _review_fact(st, prof.name, sha, len(commits), parts),
              "fixed": sum(1 for r in rows if r["status"] == "fixed"),
              "accepted": sum(1 for r in rows if r["status"] == "accepted"),
              "open": sum(open_by.values())}
     return sha, unmet, facts
 
 
-def _review_fact(st, name, sha, commits):
+def _review_fact(st, name, sha, commits, parts=None):
     """What the reviewer saw, from the latest whole-tree run on the release model at the pin, else the commit count
-    alone."""
+    alone, with the number of runs where the gate needed those over named files."""
     rows = [r for r in st.reviews(name) if r.get("whole") and r["head"] == sha and r.get("model") == RELEASE_MODEL]
     if not rows:
-        return f"{commits} commits by range runs"
-    run = [r for r in rows if r["run"] == rows[-1]["run"] and not r.get("follow_up")]   # a follow-up shows no diff
+        runs = f"{parts.runs} reads of named files and {parts.ranges} range runs" if parts else "range runs"
+        return f"{commits} commits by {runs}"
+    # a follow-up shows no diff; of a call made again (D-256) the latest row counts
+    run = list({r.get("part", 0): r for r in rows if r["run"] == rows[-1]["run"] and not r.get("follow_up")}.values())
     shown = sum(r.get("files", 0) for r in run)
     unread = "".join(f", {n} {what}" for n, what in ((run[0].get("spikes", 0), "under spikes/ not reviewed"),
                                                      (run[0].get("binaries", 0), "binary not reviewed")) if n)
@@ -161,11 +282,16 @@ def verify(st, repo):
         reasons.append("the store holds no such stamp")
     if _git(repo, "merge-base", "--is-ancestor", sha, "HEAD").returncode != 0:
         return reasons + [f"the stamped commit {sha[:12]} is not an ancestor of HEAD"]
-    later = _git(repo, "rev-list", f"{sha}..HEAD").stdout.decode().split()
-    for commit in later:
-        names = _git(repo, "diff-tree", "-r", "-m", "--root", "--no-commit-id", "--name-only", "-z", commit)
+    later = _git(repo, "rev-list", f"{sha}..HEAD")
+    if later.returncode != 0:   # an answer that was cut short names too few commits, or none (D-270)
+        return reasons + ["git cannot list the commits after the stamped one"]
+    for commit in later.stdout.decode().split():
+        names = _git(repo, "diff-tree", gitrange.EVERY_PATH, "-r", "-m", "--root", "--no-commit-id", "--name-only", "-z",
+                     commit)
         touched = {n.decode(errors="replace") for n in names.stdout.split(b"\0") if n}
-        if touched - set(AFTER):
+        if names.returncode != 0:
+            reasons.append(f"git cannot say what commit {commit[:12]} after the stamped one changes")
+        elif touched - set(AFTER):
             reasons.append(f"commit {commit[:12]} after the stamped one changes more than {' and '.join(AFTER)}")
     return reasons
 

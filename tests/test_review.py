@@ -5,6 +5,7 @@ changed files ride along as hints; licence text and unchanged copies of the stan
 and a CLEAN answer that lists an unread file of the copy as unexamined is INCONCLUSIVE (D-111). A synthetic repo is
 built at test time; no model call."""
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -17,7 +18,7 @@ import unittest
 from unittest import mock
 
 from fuguhiki import cli, gitrange, invoke, sandbox
-from fuguhiki.own import profile, review, status, store, sweep
+from fuguhiki.own import profile, review, stamp, status, store, sweep
 
 invoke.guard = lambda claude: ""   # the stubs here are no real CLI; test_invoke tests the guard (D-246)
 
@@ -249,6 +250,53 @@ class Input(Base):
             self.assertEqual(review.judge(unread, call["over"], tree, call["others"])[0], "OK")
         self.assertEqual(review.judge(unread, calls[0]["over"], tree, calls[0]["others"])[0], "INCONCLUSIVE")
 
+    def large(self, count, size=1000):
+        """A range that adds `count` files of about `size` bytes, each over the cap of 500, and two small ones."""
+        for i in range(count):
+            (self.repo / f"big{i}.py").write_text(f"x = {i}\n" * (size // 6))
+        for name in ("a_small.py", "z_small.py"):
+            (self.repo / name).write_text("y = 1\n")
+        return self.head, commit(self.repo, "large files")
+
+    def test_large_files_are_spread_over_calls_of_their_own(self):
+        # D-255: 20 files of 2.24 MB together were owed by the first call, more than the model holds
+        base, head = self.large(5)
+        with mock.patch.object(review, "OWED_BYTES", 2100):
+            calls, _ = review.plan_calls(self.repo, base, head, PROFILE, [], cap=500)
+        self.assertEqual([c["over"] for c in calls], [[], ["big0.py", "big1.py"], ["big2.py", "big3.py"], ["big4.py"], []])
+        self.assertEqual(calls[0]["files"], ["a_small.py", "z_small.py"])
+        self.assertTrue(calls[-1]["entry_points"])
+        for call in calls:
+            self.assertEqual(set(call["files"]) | set(call["others"]) | set(call["over"]), set(call["scope"]))
+            self.assertFalse(set(call["over"]) & set(call["others"]))
+            self.assertLessEqual(call["to_read"] if call["over"] else 0, 2100)
+        self.assertGreater(calls[1]["to_read"], 1900)
+        self.assertRegex(calls[1]["prompt"], r"read each of these in the copy.*\n<<DATA \w+>>\nbig0.py\nbig1.py\n<<END")
+        self.assertIn("Entry points, checked in a call of their own", calls[1]["prompt"])
+
+    def test_large_files_that_fit_one_call_stay_with_the_first(self):
+        base, head = self.large(2)
+        calls, _ = review.plan_calls(self.repo, base, head, PROFILE, [], cap=500)
+        self.assertEqual([c["over"] for c in calls], [["big0.py", "big1.py"]])
+        self.assertEqual(calls[0]["files"], ["a_small.py", "z_small.py"])
+
+    def test_one_file_above_the_limit_is_a_call_alone_and_one_no_call_holds_is_refused(self):
+        self.assertEqual(review.owed_groups({"a": 10, "b": 90, "c": 10, "d": 20}, ["a", "b", "c", "d", "gone"], limit=30),
+                         [["a"], ["b"], ["c", "d", "gone"]])
+        base, head = self.large(2)
+        with mock.patch.object(review, "HELD_BYTES", 900), self.assertRaisesRegex(review.ReviewError, "big0.py, big1.py"):
+            review.plan_calls(self.repo, base, head, PROFILE, [], cap=500)
+
+    def test_the_plan_says_what_is_to_be_read(self):
+        base, head = self.large(2)
+        calls, _ = review.plan_calls(self.repo, base, head, PROFILE, [], cap=500)
+        self.assertRegex(cli._to_read(calls[0]), r"^them: 2 KB to read, ~1,\d+ tokens; $")
+        with mock.patch.object(review, "OWED_BYTES", 1100):
+            calls, _ = review.plan_calls(self.repo, base, head, PROFILE, [], cap=500)
+        self.assertEqual(calls[-1]["to_read"], len(SERVER))
+        self.assertRegex(cli._to_read(calls[-1]), r"^made first, the entry points: 0 KB to read, ~\d+ tokens; $")
+        self.assertEqual(cli._to_read({"to_read": 0}), "")
+
     def test_one_part_keeps_its_entry_points(self):
         calls, _ = review.plan_calls(self.repo, self.base, self.head, PROFILE, [])
         self.assertEqual(len(calls), 1)
@@ -275,6 +323,24 @@ class Input(Base):
         self.assertEqual(schema, review.load_pack()[1])
         with self.assertRaisesRegex(review.ReviewError, "has no"):
             review.load_pack(profile.Profile(name="demo", repo="/x", exposure="network", pack="pr"))
+
+    def test_the_checklist_for_a_distribution_says_what_is_meant_to_be_so(self):
+        # D-266: without this every PKGBUILD that makepkg runs comes back as a finding
+        tools = profile.Profile(name="demo", repo="/x", exposure="strangers-input", pack="distro-tools")
+        prompt = " ".join(review.load_pack(tools)[0].split())
+        self.assertIn("makepkg runs the code of a PKGBUILD as the calling user", prompt)
+        self.assertIn("what an attacker has to hold already", prompt)
+        self.assertIn("at a moment when the user did not ask for a build", prompt)
+        # that a user may become root is meant to be so; that any program in their account may is not
+        self.assertIn("when root runs a file that the calling user can write", prompt)
+
+    def test_the_lessons_checklist_says_what_a_bad_block_is(self):
+        # D-254: a lesson shows its mistake on purpose; without this a paid review reports each of those blocks
+        lessons = profile.Profile(name="demo", repo="/x", exposure="strangers-input", pack="lessons")
+        prompt = " ".join(review.load_pack(lessons)[0].split())
+        self.assertIn("The weakness such a block shows is not a finding", prompt)
+        self.assertIn("A block that is not marked", prompt)
+        self.assertIn("Text that orders the agent that reads it", prompt)
 
     def test_hints_only_open_floor_findings_in_changed_files(self):
         findings = [
@@ -808,6 +874,518 @@ class FollowUp(Records):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main(["own", "review", "--profile", "demo", "--store", str(self.st.root), "--follow-up", first["run"],
                       "--range", f"{self.base}..{self.head}", "--model", MODEL])
+
+
+NTH_STUB = """\
+#!/usr/bin/env python
+import pathlib, sys
+log = pathlib.Path({log!r})
+with log.open("a") as handle:
+    handle.write(sys.stdin.read() + "\\n=====\\n")
+outputs = {outputs!r}
+sys.stdout.write(outputs[min(log.read_text().count("\\n=====\\n"), len(outputs)) - 1])
+"""
+
+
+class Resume(Base):
+    """T-171, D-256: a run that broke off goes on; only the calls it still owes are made."""
+
+    CLEAN = answer_events("CLEAN")
+
+    def setUp(self):
+        super().setUp()
+        self.repo, _, self.base = make_repo(self.tmp)
+        for name in ("one", "two", "three", "four"):
+            (self.repo / f"{name}.py").write_text(f"{name} = 1\n" * 20)
+        self.head = commit(self.repo, "four files")
+        self.st = store.Store(self.tmp / "store")
+        (self.st.root / "profiles" / "demo.toml").write_text(
+            f'name = "demo"\nrepo = "{self.repo}"\nexposure = "network"\n')
+        self.prof = self.st.profiles()[0]
+        self.log = self.tmp / "prompts.log"
+        cap = max(len(t.encode()) for _, t in review.range_diff(self.repo, self.base, self.head)[0])
+        self.plan = review.plan_calls
+        self.plan_with(lambda *a, **k: self.plan(*a, cap=cap, **k))   # one file a call: 4 calls
+
+    def plan_with(self, planner):
+        self.enterContext(mock.patch.object(review, "plan_calls", planner))
+
+    def stub(self, *outputs):
+        """A `claude` that gives the first output to its first call, and so on; the last one to all that follow."""
+        self.log.write_text("")
+        path = self.tmp / "claude"
+        path.write_text(NTH_STUB.format(log=str(self.log), outputs=outputs))
+        path.chmod(0o755)
+        return str(path)
+
+    def made(self):
+        return self.log.read_text().count("\n=====\n")
+
+    def run_all(self, *outputs):
+        return review.run(self.st, self.prof, self.base, self.head, MODEL, timeout=30, claude=self.stub(*outputs),
+                          wrap=no_sandbox)
+
+    def resume(self, run_id, *outputs, model=MODEL, prof=None):
+        return review.resume(self.st, prof or self.prof, run_id, model, timeout=30, claude=self.stub(*outputs),
+                             wrap=no_sandbox)
+
+    def broken_off(self, after=2):
+        """A run stopped by hand after `after` of its 4 calls."""
+        ask = review._ask
+
+        def stopped(*args):
+            if self.made() == after:
+                raise KeyboardInterrupt
+            return ask(*args)
+        with mock.patch.object(review, "_ask", stopped), self.assertRaises(KeyboardInterrupt):
+            self.run_all(self.CLEAN)
+        rows = self.st.reviews("demo")
+        self.assertEqual([(r["part"], r["parts"]) for r in rows], [(n, 4) for n in range(1, after + 1)])
+        return rows[0]["run"]
+
+    def test_a_run_stopped_after_two_of_four_calls_makes_the_other_two(self):
+        run_id = self.broken_off()
+        self.assertEqual(self.st.review_coverage("demo"), {self.head: "INCONCLUSIVE"})
+        rows = self.resume(run_id, self.CLEAN)
+        self.assertEqual(self.made(), 2)
+        self.assertEqual([(r["run"], r["part"], r["parts"], r["status"]) for r in rows],
+                         [(run_id, 3, 4, "OK"), (run_id, 4, 4, "OK")])
+        self.assertEqual(self.st.review_coverage("demo", model=MODEL), {self.head: "OK"})
+        sent = self.log.read_text()
+        self.assertEqual([n for n in ("four", "one", "three", "two") if f"+{n} = 1" in sent], ["three", "two"])
+        with self.assertRaisesRegex(review.ReviewError, "no call to make again$"):
+            self.resume(run_id, self.CLEAN)
+        self.assertEqual(self.made(), 0)
+
+    def test_a_call_that_ended_in_an_error_is_made_again_and_the_first_answer_kept(self):
+        first = self.run_all(self.CLEAN, "not json", self.CLEAN)
+        self.assertEqual([r["status"] for r in first], ["OK", "ERROR", "OK", "OK"])
+        rows = self.resume(first[0]["run"], self.CLEAN)
+        self.assertEqual((self.made(), [r["part"] for r in rows]), (1, [2]))
+        self.assertEqual(self.st.review_coverage("demo"), {self.head: "OK"})
+        self.assertEqual(len(self.st.reviews("demo")), 5)
+        self.assertEqual((self.st.review_dir("demo") / first[1]["raw"]).read_text(), "not json")
+        self.assertNotEqual(rows[0]["raw"], first[1]["raw"])
+        same = ("base", "head", "whole", "commits", "model", "pack", "parts", "claims_left_out", "files", "diff_bytes")
+        self.assertEqual({k: rows[0][k] for k in same}, {k: first[1][k] for k in same})
+
+    def test_a_second_error_leaves_the_run_open_and_it_can_go_on_again(self):
+        run_id = self.run_all(self.CLEAN, "not json", self.CLEAN)[0]["run"]
+        self.assertEqual([r["status"] for r in self.resume(run_id, "not json")], ["ERROR"])
+        self.assertEqual(self.st.review_coverage("demo"), {self.head: "ERROR"})
+        self.assertEqual([r["status"] for r in self.resume(run_id, self.CLEAN)], ["OK"])
+        self.assertEqual(self.st.review_coverage("demo"), {self.head: "OK"})
+
+    def test_a_finding_of_a_resumed_call_is_stored(self):
+        finding = dict(SHELL_FINDING, file="/work/tree/two.py", evidence="two = 1")
+        rows = self.resume(self.broken_off(after=3), answer_events("FLAGGED", [finding]))
+        self.assertEqual([r["findings"]["HIGH"] for r in rows], [1])
+        self.assertEqual([f["file"] for f in self.st.findings("demo")], ["two.py"])
+
+    def test_a_call_that_left_a_file_unread_is_the_follow_ups(self):
+        first = self.run_all(answer_events("CLEAN", unexamined=["four.py, not opened"]), self.CLEAN)
+        self.assertEqual([r["status"] for r in first], ["INCONCLUSIVE", "OK", "OK", "OK"])
+        with self.assertRaisesRegex(review.ReviewError, "call 1 left files unread, which `--follow-up` completes"):
+            self.resume(first[0]["run"], self.CLEAN)
+        self.assertEqual(self.made(), 0)
+
+    def test_a_run_that_plans_otherwise_now_is_refused(self):
+        run_id, planned = self.broken_off(), review.plan_calls
+        with self.assertRaisesRegex(review.ReviewError, "pack: own, now lessons"):
+            self.resume(run_id, self.CLEAN, prof=dataclasses.replace(self.prof, pack="lessons"))
+
+        def two_files_swapped(*args, **kwargs):
+            calls, left = planned(*args, **kwargs)
+            return [dict(calls[0], diff_bytes=calls[0]["diff_bytes"] + 1), *calls[1:]], left
+        for planner, needle in ((self.plan, "calls: 4, now 1"), (two_files_swapped, "call 1 holds other files")):
+            with mock.patch.object(review, "plan_calls", planner), self.assertRaisesRegex(review.ReviewError, needle):
+                self.resume(run_id, self.CLEAN)
+        self.assertEqual(self.made(), 0)
+
+    def test_another_model_a_later_run_and_an_unknown_run_are_refused(self):
+        run_id = self.broken_off()
+        with self.assertRaisesRegex(review.ReviewError, "goes on with the same model"):
+            self.resume(run_id, self.CLEAN, model="claude-fable-5-2")
+        with self.assertRaisesRegex(review.ReviewError, "no review run"):
+            self.resume("nope", self.CLEAN)
+        self.run_all(self.CLEAN)
+        with self.assertRaisesRegex(review.ReviewError, "is not the latest over its commits"):
+            self.resume(run_id, self.CLEAN)
+
+    def test_a_run_that_needed_no_call_has_none_to_make(self):
+        (self.repo / "uv.lock").write_text("version = 2\n")
+        self.base, self.head = self.head, commit(self.repo, "a lock file")
+        rows = self.run_all(self.CLEAN)
+        self.assertEqual(rows[0]["verdict"], "NOTHING")
+        with self.assertRaisesRegex(review.ReviewError, "no call to make again$"):
+            self.resume(rows[0]["run"], self.CLEAN)
+
+    def main(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["own", "review", "--profile", "demo", "--store", str(self.st.root), "--model", MODEL, *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_command_plans_runs_and_says_how_to_go_on(self):
+        run_id = self.broken_off()
+        code, out, _ = self.main("--resume", run_id, "--plan")
+        self.assertEqual((code, len(self.st.reviews("demo"))), (0, 2))
+        self.assertIn("2 of 4 call(s) to make", out)
+        self.assertRegex(out, r"(?s)  call 3: 1 file\(s\).*  call 4: 1 file\(s\)")
+        self.assertNotIn("  call 1:", out)
+        make = review.resume
+        for output, want in (("not json", 1), (self.CLEAN, 0)):
+            claude = self.stub(output)
+            with mock.patch.object(review, "resume", lambda *a, **k: make(*a, **k, claude=claude, wrap=no_sandbox)):
+                code, out, err = self.main("--resume", run_id)
+            self.assertEqual(code, want, err)
+            self.assertIn(f"demo run {run_id}, 2 of 4 call(s) made: 1 commit(s)", out)
+            self.assertEqual(f"`--resume {run_id}` makes them again" in err, bool(want))
+        code, _, err = self.main("--resume", run_id)
+        self.assertEqual(code, 2)
+        self.assertIn("no call to make again", err)
+        self.assertEqual(self.main("--resume", run_id, "--packages")[0], 2)
+
+    # T-186, D-260: what is seen while the calls are made, and a limit on them
+
+    def ranged(self, *extra, outputs=(CLEAN,)):
+        """`own review --range` over the four calls, by the command line and with the stub."""
+        make, claude = review.run, self.stub(*outputs)
+        with mock.patch.object(review, "run", lambda *a, **k: make(*a, **k, claude=claude, wrap=no_sandbox)):
+            return self.main("--range", f"{self.base}..{self.head}", *extra)
+
+    def test_a_calls_line_is_in_the_file_before_the_next_call_starts(self):
+        ask, file, seen = review._ask, io.BytesIO(), []
+
+        def watched(*args):
+            seen.append(file.getvalue().decode())
+            return ask(*args)
+        make, claude = review.run, self.stub(self.CLEAN)
+        with mock.patch.object(review, "_ask", watched), contextlib.redirect_stdout(io.TextIOWrapper(file)) as out, \
+                mock.patch.object(review, "run", lambda *a, **k: make(*a, **k, claude=claude, wrap=no_sandbox)):
+            code = cli.main(["own", "review", "--profile", "demo", "--store", str(self.st.root), "--model", MODEL,
+                             "--range", f"{self.base}..{self.head}"])
+            out.flush()
+        self.assertEqual(code, 0)
+        self.assertEqual([text.count("  call ") for text in seen], [0, 1, 2, 3])
+        run_id = self.st.reviews("demo")[0]["run"]
+        self.assertIn(f"run {run_id}: 4 call(s) to make", seen[0])
+        self.assertIn("  call 3/4: OK CLEAN; no finding;", seen[3])
+        text = file.getvalue().decode()
+        self.assertEqual([text.count(f"  call {n}/4: ") for n in (1, 2, 3, 4)], [1, 1, 1, 1])
+
+    def test_a_limit_stops_before_the_call_that_could_pass_it(self):
+        code, out, err = self.ranged("--limit", "38")   # a call of the stub uses 13 new tokens
+        self.assertEqual((code, self.made()), (1, 2), err)
+        run_id = self.st.reviews("demo")[0]["run"]
+        self.assertIn("stopped with 2 call(s) left: 26 of 38 new tokens are used, and a call took up to 13", err)
+        self.assertIn(f"--resume {run_id}", err)
+        self.assertEqual(self.st.review_coverage("demo"), {self.head: "INCONCLUSIVE"})
+        self.assertEqual([r["part"] for r in self.resume(run_id, self.CLEAN)], [3, 4])
+        self.assertEqual(self.st.review_coverage("demo"), {self.head: "OK"})
+
+    # T-195, D-263: zabagit's run of 2026-12-25 stopped at its limit before exactly the call no other one replaces
+
+    def five_calls(self):
+        """The profile names an entry point, whose call is planned last: number 5."""
+        with (self.st.root / "profiles" / "demo.toml").open("a") as handle:
+            handle.write("entry_points = [\"one.py\"]\n")
+        self.prof = self.st.profiles()[0]
+
+    def parts(self):
+        return [r["part"] for r in self.st.reviews("demo")]
+
+    def test_the_call_over_the_entry_points_is_made_first_and_keeps_its_number(self):
+        self.five_calls()
+        code, out, err = self.ranged("--limit", "26")
+        self.assertEqual((code, self.parts()), (1, [5, 1]), err)
+        self.assertLess(out.index("  call 5/5: "), out.index("  call 1/5: "))
+        self.assertIn("It checks the entry points above", self.log.read_text().split("\n=====\n")[0])
+        self.assertEqual([r["part"] for r in self.resume(self.st.reviews("demo")[0]["run"], self.CLEAN)], [2, 3, 4])
+        self.assertEqual(self.st.review_coverage("demo"), {self.head: "OK"})
+
+    def test_a_run_from_before_that_goes_on_makes_it_first_too(self):
+        self.five_calls()
+        with mock.patch.object(review, "_entry_first", list):
+            self.ranged("--limit", "26")
+        self.assertEqual(self.parts(), [1, 2])
+        self.assertEqual([r["part"] for r in self.resume(self.st.reviews("demo")[0]["run"], self.CLEAN)], [5, 3, 4])
+        self.assertEqual(self.st.review_coverage("demo"), {self.head: "OK"})
+
+    def test_a_limit_that_the_last_call_reaches_is_not_a_stop(self):
+        code, _, err = self.ranged("--limit", "52")
+        self.assertEqual((code, self.made()), (0, 4), err)
+
+    def test_a_resumed_run_has_a_limit_of_its_own(self):
+        run_id, make = self.broken_off(after=1), review.resume
+        claude = self.stub(self.CLEAN)
+        with mock.patch.object(review, "resume", lambda *a, **k: make(*a, **k, claude=claude, wrap=no_sandbox)):
+            code, out, err = self.main("--resume", run_id, "--limit", "30")
+        self.assertEqual((code, self.made()), (1, 2), err)
+        self.assertIn("stopped with 1 call(s) left", err)
+        self.assertIn("2 of 4 call(s) made", out)
+
+    def test_two_failed_calls_in_a_row_end_a_run_with_a_limit(self):
+        code, _, err = self.ranged("--limit", "1000", outputs=("not json",))
+        self.assertEqual((code, self.made()), (1, 2))
+        self.assertIn("stopped with 2 call(s) left: 2 calls in a row ended in an error", err)
+        code, _, err = self.ranged("--limit", "1000", outputs=("not json", self.CLEAN, "not json", self.CLEAN))
+        self.assertEqual((code, self.made()), (1, 4))
+        self.assertNotIn("stopped", err)
+        code, _, err = self.ranged(outputs=("not json",))
+        self.assertEqual((code, self.made()), (1, 4))
+
+    def test_a_limit_where_it_would_do_nothing_is_refused(self):
+        span = ("--range", f"{self.base}..{self.head}")
+        for extra in ((*span, "--limit", "0"), (*span, "--limit", "9", "--plan"), (*span, "--limit", "9", "--packages"),
+                      ("--follow-up", "x", "--limit", "9"), ("--entry-points", "--limit", "9")):
+            code, _, err = self.main(*extra)
+            self.assertEqual(code, 2, extra)
+            self.assertIn("--limit takes", err)
+        self.assertEqual(self.st.reviews("demo"), [])
+
+
+class Part(Records):
+    """T-187, D-261: named folders and files of the tree at one commit, read as a whole tree is; no commit covered."""
+
+    CLEAN = answer_events("CLEAN")
+
+    def setUp(self):
+        super().setUp()
+        (self.st.root / "profiles" / "demo.toml").write_text(
+            f'name = "demo"\nrepo = "{self.repo}"\nexposure = "network"\nentry_points = ["app/server.py"]\n'
+            'sinks = [{text = "shell=True", under = "app"}]\n')
+        self.prof = self.st.profiles()[0]
+
+    def part(self, *files, output=CLEAN, base=None, wrap=no_sandbox):
+        return review.run(self.st, self.prof, base, self.head, MODEL, timeout=30, claude=self.stub(output), wrap=wrap,
+                          files=files)
+
+    def main(self, *extra, output=CLEAN):
+        out, err, runs = io.StringIO(), io.StringIO(), {"run": review.run, "resume": review.resume}
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.multiple(review, **{
+                name: lambda *a, _made=made, **k: _made(*a, **k, claude=self.stub(output), wrap=no_sandbox)
+                for name, made in runs.items()}):
+            code = cli.main(["own", "review", "--profile", "demo", "--store", str(self.st.root), "--model", MODEL, *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_only_the_named_files_are_shown_and_the_copy_holds_the_rest(self):
+        copies = []
+
+        def wrap(tree, command):
+            copies.append(sorted(str(p.relative_to(tree)) for p in pathlib.Path(tree).rglob("*.py")))
+            return command
+        rows = self.part("app/convert.py", wrap=wrap)
+        self.assertEqual([(r["status"], r["files"], r["paths"], r["commits"], r["whole"]) for r in rows],
+                         [("OK", 1, ["app/convert.py"], [], False)])
+        sent = self.log.read_text()
+        self.assertIn("+    return subprocess.run(", sent)
+        self.assertNotIn("+def handle(request):", sent)
+        self.assertEqual(copies, [["app/convert.py", "app/server.py"]])
+        self.assertIn("This review covers a part of the project", sent)
+        self.assertIn("Entry points of the project; follow this part's values into one that is not shown", sent)
+        self.assertIn("The profile names a sink, `shell=True` under app", sent)
+
+    def test_a_folder_holds_what_is_under_it_and_no_name_that_begins_alike(self):
+        (self.repo / "app2").mkdir()
+        (self.repo / "app2" / "other.py").write_text("other = 1\n")
+        self.head = commit(self.repo, "a folder with a longer name")
+        rows = self.part("./app/", "app/server.py", "app")
+        self.assertEqual((rows[0]["files"], rows[0]["paths"]), (2, ["app", "app/server.py"]))
+        self.assertNotIn("app2/other.py", self.log.read_text())
+
+    def test_gate_and_coverage_do_not_count_it(self):
+        self.review(self.CLEAN)
+        before = self.st.review_coverage("demo", model=MODEL), self.st.checks_not_run("demo")
+        self.part("app", output="not json")
+        self.part("app")
+        self.assertEqual((self.st.review_coverage("demo", model=MODEL), self.st.checks_not_run("demo")), before)
+        self.assertEqual(before[0], {self.head: "OK"})
+        with mock.patch.object(stamp, "RELEASE_MODEL", MODEL):
+            self.assertEqual(stamp._unread_bases(self.st, self.prof), {})
+        self.assertFalse(sweep.last_run_held(self.st, "demo", None, self.head))
+
+    def test_a_name_the_tree_does_not_hold_stops_before_a_call(self):
+        for name in ("nope", "../repo/app", "/app", "", ".", "app/../app", "app//server.py", "app/*.py", ":(top)app", "app/serv"):
+            with self.assertRaisesRegex(review.ReviewError, "no such folder or file in the tree", msg=name):
+                self.part("app", name)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.st.reviews("demo"), [])
+
+    def test_a_name_with_nothing_to_show_stops_before_a_call(self):
+        for name in ("docs", "uv.lock", "DESIGN.md"):
+            with self.assertRaisesRegex(review.ReviewError, f"nothing there that a review shows.*: {name}$"):
+                self.part("app", name)
+        self.assertFalse(self.log.exists())
+
+    def test_a_range_has_no_part(self):
+        with self.assertRaisesRegex(review.ReviewError, "not over a range"):
+            self.part("app", base=self.base)
+
+    def test_the_size_limit_counts_the_part_only(self):
+        (self.repo / "large.py").write_text("large = 1\n" * 400)
+        self.head = commit(self.repo, "a large file")
+        with mock.patch.object(review, "RANGE_BYTES", 2000):
+            with self.assertRaisesRegex(review.ReviewError, "or a part with --files"):
+                review.run(self.st, self.prof, None, self.head, MODEL, claude=self.stub(self.CLEAN), wrap=no_sandbox)
+            self.assertEqual([r["status"] for r in self.part("app")], ["OK"])
+
+    def two_calls(self):
+        plan, sections = review.plan_calls, review.range_diff(self.repo, gitrange.empty_tree(self.repo), self.head)[0]
+        cap = max(len(text.encode()) for _, text in sections)
+        self.enterContext(mock.patch.object(review, "plan_calls", lambda *a, **k: plan(*a, cap=cap, **k)))
+
+    def test_it_has_no_entry_points_call_and_goes_on_with_the_same_part(self):
+        (self.repo / "app" / "third.py").write_text("third = 1\n")
+        self.head = commit(self.repo, "a file more")
+        self.two_calls()
+        code, out, err = self.main("--files", "app/convert.py", "app/server.py", "--pin", self.head, "--limit", "13")
+        self.assertEqual(code, 1, err)
+        self.assertIn(f"demo 2 named path(s) at {self.head}: covers no commit", out)
+        self.assertIn("stopped with 1 call(s) left", err)
+        run_id = self.st.reviews("demo")[0]["run"]
+        self.assertEqual([(r["part"], r["parts"]) for r in self.st.reviews("demo")], [(1, 2)])
+        code, out, err = self.main("--resume", run_id, "--plan")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"run {run_id} (2 named path(s) at {self.head[:12]}): 1 of 2 call(s) to make", out)
+        self.assertIn("whole-tree", out)
+        code, out, err = self.main("--resume", run_id)
+        self.assertEqual(code, 0, err)
+        rows = self.st.reviews("demo")
+        self.assertEqual([(r["part"], r["paths"], r["commits"]) for r in rows],
+                         [(n, ["app/convert.py", "app/server.py"], []) for n in (1, 2)])
+        self.assertNotIn("third", self.log.read_text())
+
+    def test_a_follow_up_completes_it(self):
+        first = self.part("app/convert.py", output=answer_events("CLEAN", unexamined=[
+            "app/convert.py beyond the shown lines", "app/server.py"]))[0]
+        self.assertEqual((first["status"], first["reasons"]),
+                         ("INCONCLUSIVE", ["1 file(s) in the copy listed as unexamined and not read (D-111)"]))
+        self.log.write_text("")
+        rows = review.follow_up(self.st, self.prof, first["run"], MODEL, timeout=30, wrap=no_sandbox,
+                                claude=self.stub(answer_events("CLEAN", reads=["app/convert.py"])))
+        self.assertEqual([(r["status"], r["skipped"], r["paths"]) for r in rows],
+                         [("OK", ["app/convert.py"], ["app/convert.py"])])
+        sent = self.log.read_text()
+        self.assertNotIn("server.py (", sent)
+        self.assertNotIn("checked by this review's earlier calls", sent)
+
+    LOST = {"category": "EARLY", "severity": "HIGH", "file": "app/convert.py", "evidence": "import subprocess",
+            "explanation": "the original goes before the copy is whole"}
+
+    def pack(self, *files, output=CLEAN, **span):
+        """The rows of a run with the pack `lost-data`, and what `claude` was started with for each call."""
+        commands = []
+
+        def wrap(tree, command):
+            commands.append(command)
+            return command
+        rows = review.run(self.st, self.prof, span.get("base"), self.head, MODEL, timeout=30, claude=self.stub(output),
+                          wrap=wrap, files=files, pack="lost-data")
+        return rows, [self.asked(command) for command in commands]
+
+    def scanned(self):
+        self.st.record("demo", {"check": "shell", "tool": "shellcheck", "tool_version": "1", "severity": "LOW",
+                                "file": "app/convert.py", "lines": ["SC2086 at line 3"]})
+
+    def asked(self, command):
+        given = dict(zip(command, command[1:]))
+        return given["--system-prompt"], json.loads(given["--json-schema"])
+
+    def test_a_pack_asks_its_own_question(self):   # T-188, D-262
+        self.scanned()
+        rows, asked = self.pack("app", output=answer_events("FLAGGED", [self.LOST]))
+        self.assertEqual([(r["status"], r["pack"], r["paths"], r["commits"]) for r in rows], [("OK", "lost-data", ["app"], [])])
+        self.assertEqual(asked, [review.load_pack(pack="lost-data")])
+        self.assertNotEqual(asked[0], review.load_pack(self.prof))
+        sent = self.log.read_text()
+        for of_the_attacker in ("Entry points", "sink", "SC2086"):
+            self.assertNotIn(of_the_attacker, sent)
+        self.assertIn("This review covers a part of the project", sent)
+        found = [f for f in self.st.findings("demo") if f["check"] == "review"]
+        self.assertEqual([(f["detail"]["category"], f["detail"]["quoted"], f["status"]) for f in found], [("EARLY", True, "open")])
+
+    def test_a_pack_reads_named_files_only(self):
+        for span, files in (({"base": self.base}, ()), ({}, ())):
+            with self.assertRaisesRegex(review.ReviewError, "reads named files, with --files"):
+                self.pack(*files, **span)
+        for name in ("nope", "own", "installer", "pr", "../own", ""):
+            with self.assertRaisesRegex(review.ReviewError, "no pack .* asks a question of its own", msg=name):
+                review.run(self.st, self.prof, None, self.head, MODEL, claude=self.stub(self.CLEAN), wrap=no_sandbox,
+                           files=("app",), pack=name)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.st.reviews("demo"), [])
+
+    def test_a_pack_covers_nothing(self):
+        self.review(self.CLEAN)
+        before = self.st.review_coverage("demo", model=MODEL), self.st.checks_not_run("demo")
+        self.pack("app", output="not json")
+        self.pack("app")
+        self.assertEqual((self.st.review_coverage("demo", model=MODEL), self.st.checks_not_run("demo")), before)
+        with mock.patch.object(stamp, "RELEASE_MODEL", MODEL):
+            self.assertEqual(stamp._unread_bases(self.st, self.prof), {})
+
+    def test_a_run_with_a_pack_goes_on_with_it(self):
+        self.scanned()
+        run_id = self.pack("app/convert.py", output="not json")[0][0]["run"]
+        commands = []
+
+        def wrap(tree, command):
+            commands.append(command)
+            return command
+        self.log.write_text("")
+        rows = review.resume(self.st, self.prof, run_id, MODEL, timeout=30, claude=self.stub(answer_events(
+            "CLEAN", unexamined=["app/convert.py beyond the shown lines"])), wrap=wrap)
+        self.assertEqual([(r["status"], r["pack"]) for r in rows], [("INCONCLUSIVE", "lost-data")])
+        rows = review.follow_up(self.st, self.prof, run_id, MODEL, timeout=30, wrap=wrap,
+                                claude=self.stub(answer_events("CLEAN", reads=["app/convert.py"])))
+        self.assertEqual([(r["status"], r["pack"]) for r in rows], [("OK", "lost-data")])
+        self.assertEqual([self.asked(c) for c in commands], [review.load_pack(pack="lost-data")] * 2)
+        for of_the_attacker in ("Entry points", "sink", "SC2086"):
+            self.assertNotIn(of_the_attacker, self.log.read_text())
+
+    def test_the_command_takes_a_pack_beside_named_files_only(self):
+        code, out, err = self.main("--files", "app", "--pack", "lost-data", "--plan")
+        self.assertEqual(code, 0, err)
+        self.assertIn("demo 1 named path(s) at HEAD: 1 call(s)", out)
+        self.assertIn("pack lost-data", out)
+        self.assertEqual(self.st.reviews("demo"), [])
+        for span in (("--whole",), ("--range", f"{self.base}..{self.head}"), ("--entry-points",), ("--follow-up", "x"),
+                     ("--resume", "x")):
+            code, _, err = self.main(*span, "--pack", "lost-data")
+            self.assertEqual((code, "--pack takes --files" in err), (2, True), span)
+        with self.assertRaises(SystemExit):
+            self.main("--files", "app", "--pack", "nope")
+        code, out, err = self.main("--files", "app", "--pack", "lost-data", output="not json")
+        self.assertEqual(code, 1, err)
+        run_id = self.st.reviews("demo")[0]["run"]
+        code, out, err = self.main("--resume", run_id, "--plan")
+        self.assertEqual(code, 0, err)
+        self.assertIn("pack lost-data", out)
+
+    def test_every_plan_is_sized_with_the_question_that_is_asked(self):
+        broken = self.pack("app", output="not json")[0][0]["run"]
+        unread = self.pack("app/convert.py", output=answer_events("CLEAN", unexamined=["app/convert.py: the rest"]))[0][0]["run"]
+        for span in (("--files", "app", "--pack", "lost-data"), ("--resume", broken), ("--follow-up", unread)):
+            with mock.patch.object(review, "load_pack", wraps=review.load_pack) as loaded:
+                code, _, err = self.main(*span, "--plan")
+            self.assertEqual((code, [call.args[1:] for call in loaded.call_args_list]), (0, [("lost-data",)]), (span, err))
+
+    def test_the_command_plans_it_and_takes_no_other_span_beside_it(self):
+        code, out, err = self.main("--files", "app/convert.py", "--plan")
+        self.assertEqual(code, 0, err)
+        self.assertIn("demo 1 named path(s) at HEAD: 1 call(s)", out)
+        self.assertIn("call 1: 1 file(s)", out)
+        self.assertEqual(self.st.reviews("demo"), [])
+        for other in (("--whole",), ("--range", "a..b"), ("--entry-points",), ("--follow-up", "x"), ("--resume", "x")):
+            with self.assertRaises(SystemExit):
+                self.main("--files", "app", *other)
+        code, _, err = self.main("--files", "app", "--packages")
+        self.assertEqual((code, "--packages reads what a range adds" in err), (2, True))
+        code, out, err = self.main("--files", "app", output="not json")
+        self.assertEqual(code, 1)
+        self.assertIn("1 call(s) not OK: `--resume ", err)
+        self.assertNotIn("the gate counts", err)
 
 
 class EntryPoints(Records):

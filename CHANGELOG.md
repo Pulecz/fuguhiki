@@ -4,6 +4,38 @@ Versions per DESIGN's scope ladder (D-105, amended by D-113: 0.2 the floor, 0.3 
 stamp, 0.5 the sweep by hand + fuzzing (D-115), 1.0.0 every Trust status row passes). `__version__` is also part
 of the review cache key (principle 7), so a bump re-reviews anything resumed from an older run.
 
+## Unreleased
+
+## 0.5.15 - 2026-12-25
+- `own review` reads a tree with many large files: more than 250 KB of files too large to show get calls of their own,
+  where one call had to read them all, and `--plan` says how much each call has to read (T-170, D-255).
+- `own review --resume RUN` goes on with a review that broke off or had a failed call, and pays only for the calls still
+  missing (T-171, D-256).
+- `own gate`: a review across a rewritten history counts only when the old history was read itself; before, it counted
+  always (T-173, D-257).
+- `own show --profile NAME` prints a project's open findings with their text, by kind and file (T-186, D-260).
+- `own review` prints each call's line when the call ends, also into a file; before, all lines came after the last call.
+  `--limit N` stops before a call that could pass N new tokens and says how to go on (T-186, D-260).
+- `own review --files PATH...` reviews only the named folders and files of a project, for one that is too large to read at
+  once (T-187, D-261).
+- `own gate` counts a project that was read in parts with `--files`: each file of the release has to be read as it is, or
+  before with each change since as a range. Where something is missing, it names the files and the range (T-189, D-261).
+- `own review --files PATH... --pack lost-data` asks how the named files lose or damage a user's data with nobody attacking:
+  half-done work, a source deleted too early, a bad undo, the wrong place, an error nobody is told of (T-188, D-262).
+- `own review` makes the call over the entry points first, so that `--limit` never leaves out the one call that follows a
+  value across files (T-195, D-263).
+- `own check --profile NAME --model M`: a second look at findings by calls of their own, REAL, WRONG or UNSURE (D-267).
+- A checklist for the code of a Linux distribution, `pack = "distro-tools"` in a profile (D-266).
+- `own letter --profile NAME --to FILE` writes the frame of a letter about every open finding of a project, and
+  `--check FILE` says which ones a finished letter leaves out (T-184, D-265). The sender is read from the file's name,
+  `<sender>_handoff.md` (D-271).
+- The checklist `lost-data` also asks whether an answer given for all items reaches something the run made itself (D-264).
+- A submodule that a project's own `.gitmodules` hides from git's diffs is shown to the reviewer and counted by
+  `own stamp verify`; before, a commit that changed only such a submodule looked empty (D-270).
+- `own stamp verify` says that the stamp does not hold when git cannot list or read the commits after it (D-270).
+- `own fuzz` no longer stops with a traceback when the fuzzed code leaves a directory where a crash file belongs.
+- A profile can name the pack `lessons`, for a collection of lessons that shows faulty code on purpose (D-254).
+
 ## 0.5.14 - 2026-12-22
 - The release gate counts reviews on claude-opus-5-6 only; before, on claude-fable-5-1 only. The README lists which
   models were measured and which were not (T-095, D-228).

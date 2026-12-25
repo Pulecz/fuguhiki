@@ -87,6 +87,11 @@ def add_tokens(total, more):
     return {name: total.get(name, 0) + more.get(name, 0) for name, _ in TOKEN_FIELDS}
 
 
+def new_tokens(tokens):
+    """What a call used of its own, cache reads left out: input, cache writes and output; 0 with nothing recorded."""
+    return sum((tokens or {}).get(name, 0) for name in ("input", "cache_write", "output"))
+
+
 def token_line(tokens):
     """One human line for a token dict: input side in total and how much of it was cache, then output (D-101)."""
     if not tokens:

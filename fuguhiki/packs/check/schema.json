@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["answers"],
+  "properties": {
+    "answers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["n", "answer", "severity", "file", "lines", "reason"],
+        "properties": {
+          "n": {"type": "integer"},
+          "answer": {"type": "string", "enum": ["REAL", "WRONG", "UNSURE"]},
+          "severity": {"type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE"]},
+          "file": {"type": "string"},
+          "lines": {"type": "string"},
+          "reason": {"type": "string"}
+        }
+      }
+    }
+  }
+}

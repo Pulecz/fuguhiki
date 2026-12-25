@@ -118,6 +118,207 @@ class Gate(Base):
         self.assertEqual(stamp.gate(self.st, self.prof, "HEAD")[1], ["1 commit(s) whose latest review is not OK"])
 
 
+class RewrittenHistory(Base):
+    """T-173, D-257: a range review from an old history covers the new one only when the old one was read."""
+    def setUp(self):
+        super().setUp()
+        self.new = self.rewrite("new", "return 'ok!'  # no name here\n")
+        self.sweep(pin=self.new[-1])
+
+    def rewrite(self, branch, line):
+        """Two commits that share nothing with what was there before; their ids, the older first."""
+        git(self.repo, "checkout", "-q", "--orphan", branch)
+        out = []
+        for text in ("return 'ok'\n", line):
+            (self.repo / "app" / "server.py").write_text("def handle(request):\n    " + text)
+            out.append(commit(self.repo, f"{branch} {len(out)}"))
+        return out
+
+    def ranged(self, base, new, run="range", status_="OK", model=MODEL):
+        self.st.log_review("demo", {"run": run, "when": "2026-12-24T00:00:00Z", "base": base, "head": new[-1],
+                                    "whole": False, "commits": new, "status": status_, "files": 1, "not_shown": 0,
+                                    "model": model})
+
+    def unmet(self):
+        return stamp.gate(self.st, self.prof, "HEAD")[1]
+
+    def test_the_old_history_was_read(self):
+        self.reviewed()
+        self.ranged(self.head, self.new)
+        self.assertEqual(self.unmet(), [])
+
+    def test_the_old_history_was_not_read(self):
+        self.ranged(self.head, self.new)
+        self.assertEqual(len(self.unmet()), 1, self.unmet())
+        self.assertIn("2 of 2 commit(s) read only as the difference to another history", self.unmet()[0])
+        self.assertIn(self.head[:12], self.unmet()[0])
+
+    def test_the_old_history_was_read_in_part_or_on_another_model_or_not_ok(self):
+        self.ranged(self.head, self.new)
+        for old in ({"commits": [self.head]}, {"model": OTHER}, {"status_": "INCONCLUSIVE"}):
+            self.reviewed(run=f"old {old}", **old)
+            self.assertEqual(len(self.unmet()), 1, (old, self.unmet()))
+            self.assertIn("read only as the difference", self.unmet()[0])
+
+    def test_the_old_commit_is_not_in_the_repository(self):
+        self.reviewed(commits=["e" * 40])
+        self.ranged("e" * 40, self.new)
+        self.assertIn("read only as the difference", self.unmet()[0])
+
+    def test_a_history_rewritten_twice(self):
+        self.reviewed()
+        newer = self.rewrite("newer", "return 'ok!'  # still none\n")
+        self.sweep(pin=newer[-1])
+        self.ranged(self.new[-1], newer, run="second")
+        self.assertIn("read only as the difference", self.unmet()[0])
+        self.ranged(self.head, self.new, run="first")
+        self.assertEqual(self.unmet(), [])
+
+    def test_a_whole_read_of_the_new_history_needs_no_old_one(self):
+        self.reviewed(commits=self.new)
+        self.ranged(self.head, self.new)
+        self.assertEqual(self.unmet(), [])
+
+    def test_a_failed_read_of_the_difference_still_blocks(self):
+        self.reviewed(commits=self.new)
+        self.ranged(self.head, self.new, status_="ERROR")
+        self.assertEqual(self.unmet(), ["2 commit(s) whose latest review is not OK"])
+
+    def test_a_plain_range_counts_as_before(self):
+        self.reviewed(commits=self.new[:1])
+        self.ranged(self.new[0], self.new[1:])
+        self.assertEqual(self.unmet(), [])
+
+
+class InParts(Base):
+    """T-189, D-261: reads of named files add up to a read of the whole tree, file by file."""
+    def setUp(self):
+        super().setUp()
+        self.third = self.write("third", **{"app/other.py": "x = 1\n", "tool/a.py": "a = 1\n", "tool/b.py": "b = 1\n"})
+
+    def write(self, message, **files):
+        for name, text in files.items():
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_bytes(text if isinstance(text, bytes) else text.encode())
+        sha = commit(self.repo, message)
+        self.sweep(pin=sha)
+        return sha
+
+    def part(self, *paths, head=None, run=None, status_="OK", model=MODEL, pack="own", parts=1):
+        self.st.log_review("demo", {
+            "run": run or f"part {len(self.st.reviews('demo'))}", "when": "2026-12-25T00:00:00Z", "base": "4b825dc",
+            "head": head or self.third, "whole": False, "paths": list(paths), "commits": [], "status": status_, "files": 1,
+            "not_shown": 0, "model": model, "pack": pack, "part": 1, "parts": parts})
+
+    def ranged(self, base, new, status_="OK", run=None):
+        commits = git(self.repo, "rev-list", f"{base}..{new}").split()
+        self.st.log_review("demo", {
+            "run": run or f"range {base}", "when": "2026-12-25T00:00:00Z", "base": base, "head": new, "whole": False,
+            "commits": commits, "status": status_, "files": 1, "not_shown": 0, "model": MODEL})
+
+    def unmet(self):
+        return "\n".join(stamp.gate(self.st, self.prof, "HEAD")[1])
+
+    def test_parts_that_hold_every_file_count(self):
+        self.part("app/server.py", "tool")
+        self.part("app/other.py")
+        _, unmet, facts = stamp.gate(self.st, self.prof, "HEAD")
+        self.assertEqual(unmet, [])
+        self.assertEqual(facts["review"], "3 commits by 2 reads of named files and 0 range runs")
+
+    def test_the_files_that_no_part_held_are_named(self):
+        self.part("app/server.py")
+        self.assertIn("3 of 3 commit(s) never reviewed", self.unmet())
+        self.assertIn("3 file(s) that no part held, by the names `own review --files` takes: app/other.py, tool (2 files)",
+                      self.unmet())
+        self.part("app/other.py", "tool/a.py")
+        self.assertIn("1 file(s) that no part held, by the names `own review --files` takes: tool/b.py", self.unmet())
+
+    def test_parts_at_different_commits(self):
+        self.part("app", "tool")
+        fourth = self.write("fourth", **{"tool/new.py": "n = 1\n"})
+        self.part("tool/new.py", head=fourth)
+        self.assertEqual(self.unmet(), "")
+
+    def test_a_file_that_changed_since_needs_the_range(self):
+        self.part("app", "tool")
+        fourth = self.write("fourth", **{"tool/a.py": "a = 2\n"})
+        self.assertIn(f"1 file(s) changed after they were read: `own review --range` for {self.third[:12]}..{fourth[:12]}",
+                      self.unmet())
+        self.ranged(self.third, fourth, status_="ERROR", run="bad")
+        self.assertIn("changed after they were read", self.unmet())
+        self.ranged(self.third, fourth)
+        self.assertEqual(self.unmet(), "")
+
+    def test_ranges_follow_one_another_in_any_order(self):
+        self.part("app", "tool")
+        fourth = self.write("fourth", **{"tool/a.py": "a = 2\n"})
+        fifth = self.write("fifth", **{"tool/a.py": "a = 3\n"})
+        self.ranged(fourth, fifth)
+        self.assertIn("changed after they were read", self.unmet())
+        self.ranged(self.third, fourth)
+        self.assertEqual(self.unmet(), "")
+
+    def test_a_line_that_was_away_when_the_file_was_read(self):
+        """The range over all of it shows nothing of the line, and neither did the part."""
+        without = self.write("without", **{"tool/a.py": "\n"})
+        self.part("app", "tool", head=without)
+        back = self.write("back", **{"tool/a.py": "a = 1\n"})
+        self.ranged(self.third, back)
+        self.assertIn("1 file(s) changed after they were read", self.unmet())
+        self.ranged(without, back)
+        self.assertEqual(self.unmet(), "")
+
+    def test_a_part_that_did_not_end_ok(self):
+        self.part("app")
+        for bad in ({"status_": "INCONCLUSIVE"}, {"status_": "ERROR"}, {"parts": 2}):
+            self.part("tool", run=f"bad {bad}", **bad)
+            self.assertIn("2 file(s) that no part held, by the names `own review --files` takes: tool (2 files)",
+                          self.unmet(), bad)
+            self.assertIn(f"the part read by bad {bad} does not count", self.unmet())
+        self.part("tool")
+        self.assertEqual(self.unmet(), "")
+        self.part("tool/a.py", status_="ERROR", run="later")   # as with commits, the latest read counts
+        self.assertIn("takes: tool/a.py", self.unmet())
+
+    def test_another_question_or_model_does_not_count(self):
+        self.part("app", "tool", pack="lost-data")
+        self.part("app", "tool", model=OTHER)
+        self.assertNotIn("in parts", self.unmet())
+        self.assertIn("3 of 3 commit(s) never reviewed", self.unmet())
+
+    def test_parts_do_not_hide_a_review_that_failed(self):
+        self.part("app", "tool")
+        self.reviewed(commits=[self.head], status_="INCONCLUSIVE")
+        self.assertEqual(self.unmet(), "1 commit(s) whose latest review is not OK")
+
+    def test_a_history_rewritten_after_the_parts(self):
+        self.part("app", "tool")
+        git(self.repo, "checkout", "-q", "--orphan", "new")
+        new = self.write("all of it", **{"tool/a.py": "a = 1  # no name here\n"})
+        self.assertIn(f"`own review --range` for {self.third[:12]}..{new[:12]}", self.unmet())
+        self.ranged(self.third, new)
+        self.assertEqual(self.unmet(), "")
+
+    def test_a_part_from_a_commit_that_is_gone(self):
+        self.part("app", "tool", head="e" * 40, run="gone")
+        self.assertIn("the part read by gone does not count: its commit is not in this repository", self.unmet())
+
+    def test_what_a_whole_read_leaves_out_is_not_asked_for(self):
+        self.part("app", "tool")
+        self.write("more", **{"uv.lock": "version = 1\n", "docs/plan.md": "a plan\n", "LICENSE": "MIT\n",
+                              "logo.png": b"\x89PNG\0\1\2\3" * 50})
+        self.assertEqual(self.unmet(), "")
+        self.write("a script with one NUL byte", **{"tool/run.sh": b"#!/bin/sh\n# \0\nid\n"})
+        self.assertIn("takes: tool/run.sh", self.unmet())
+
+    def test_a_name_with_control_characters_is_escaped(self):
+        self.part("app", "tool")
+        self.write("odd", **{"odd\x1b[2J.py": "x = 1\n"})
+        self.assertIn("odd", self.unmet())
+        self.assertNotIn("\x1b", self.unmet())
+
+
 class Stamp(Base):
     def test_refused_unless_the_gate_passes(self):
         with self.assertRaisesRegex(stamp.StampError, "the gate is not met"):
@@ -182,6 +383,31 @@ class Verify(Base):
         self.assertEqual(stamp.verify(self.st, self.repo),
                          [(f"commit {later[:12]} after the stamped one changes more than .auditer-stamp and "
                            ".release-check")])
+
+    def test_a_moved_submodule_that_the_project_hides_fails(self):
+        self.commit_stamp()
+        before = stamp.verify(self.st, self.repo)
+        (self.repo / ".gitmodules").write_text("[submodule \"s\"]\n\tpath = s\n\tignore = all\n")     # in the work tree only
+        git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{self.head},s")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "only the submodule")
+        later = git(self.repo, "rev-parse", "HEAD")
+        plain = git(self.repo, "diff-tree", "-r", "--no-commit-id", "--name-only", later)
+        self.assertEqual((before, plain), ([], ""))               # without the option git says nothing of it
+        self.assertEqual(stamp.verify(self.st, self.repo),
+                         [f"commit {later[:12]} after the stamped one changes more than .auditer-stamp and .release-check"])
+
+    def test_a_commit_that_git_cannot_read_fails(self):
+        self.commit_stamp()
+        (self.repo / "app" / "server.py").write_text("def handle(request):\n    return 'changed'\n")
+        later = commit(self.repo, "a change after the stamp")
+        (self.repo / "app" / "server.py").write_text("def handle(request):\n    return 'ok!'\n")
+        back = commit(self.repo, "and back")
+        tree = git(self.repo, "rev-parse", f"{later}^{{tree}}")
+        (self.repo / ".git" / "objects" / tree[:2] / tree[2:]).rename(self.tmp / "gone")
+        self.assertEqual(stamp.verify(self.st, self.repo),
+                         [f"git cannot say what commit {c[:12]} after the stamped one changes" for c in (back, later)])
+        (self.repo / ".git" / "objects" / later[:2] / later[2:]).rename(self.tmp / "gone-too")
+        self.assertNotEqual(stamp.verify(self.st, self.repo), [])
 
     def test_cli_exit_codes(self):
         def main(*argv):

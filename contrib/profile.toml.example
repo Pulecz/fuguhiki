@@ -28,7 +28,7 @@ exposure = "local"
 # prototype_repo = ""
 ## The prototype's tag; empty means none.
 # prototype_ref = ""
-## fuguhiki/packs/<pack>/checklist.md added to the review prompt (D-190); empty means none.
+## fuguhiki/packs/<pack>/checklist.md added to the review prompt (D-190): installer, lessons, distro-tools; empty means none.
 # pack = ""
 ## Sinks (D-209): fixed strings whose call sites `own review --entry-points` reads with the entry points, each a
 ## table {text = "Raw(", under = "src/pages"}; `under` is a directory of the repository, empty means all of it.

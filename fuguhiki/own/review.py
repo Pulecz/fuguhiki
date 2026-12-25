@@ -33,6 +33,10 @@ PACK_DIR = packs.PACKS_DIR / "own"
 CAP_BYTES = 60_000
 # A range whose diff is larger than this is refused as a whole: review a shorter range.
 RANGE_BYTES = 10_000_000
+# What one call is given to read in the copy because it is too large to show; more is spread over calls (D-255). A
+# single file above it gets a call alone, and one above `HELD_BYTES` fits no call: at S0's rate, 660,000 tokens.
+OWED_BYTES = 250_000
+HELD_BYTES = 1_200_000
 READ_LINES = 2000   # what one Read returns; a longer file is read in parts
 MAX_HINTS = 20   # the floor's findings per call
 VERDICTS = ("confirmed", "refuted", "unsure")
@@ -117,21 +121,55 @@ def shipped_by_standard(repo, head, path, standard=None):
     return found.returncode == 0
 
 
-def load_pack(profile=None):
+PACKS = ("lost-data",)   # the packs with a question of their own, for `--pack` (T-188, D-262)
+
+
+def load_pack(profile=None, pack=None):
     """(system prompt, answer schema): S11 arm A's text (D-108) and its schema. A profile that names `pack` gets
-    `fuguhiki/packs/<pack>/checklist.md` after the prompt, with the same schema (D-190); a pack without one stops."""
+    `fuguhiki/packs/<pack>/checklist.md` after the prompt, with the same schema (D-190); a pack without one stops. `pack`,
+    one of `PACKS`, is asked instead of all that: its prompt and its schema, whatever the profile names (D-262)."""
+    if pack is not None:
+        if pack not in PACKS:
+            raise ReviewError(f"no pack {pack!r} asks a question of its own; there is {', '.join(PACKS)} (D-262)")
+        directory = packs.PACKS_DIR / pack
+        return (directory / "system_prompt.md").read_text(), json.loads((directory / "schema.json").read_text())
     prompt = (PACK_DIR / "system_prompt.md").read_text()
     if profile is not None and profile.pack:
         checklist = packs.PACKS_DIR / profile.pack / "checklist.md"
         if not checklist.is_file():
             raise ReviewError(f"profile {profile.name}: pack {profile.pack!r} has no {checklist}")
-        prompt = prompt.rstrip("\n") + "\n\n" + checklist.read_text()
+        prompt = prompt.rstrip("\n") + "\n\n" + checklist.read_text() + meant(profile)
     return prompt, json.loads((PACK_DIR / "schema.json").read_text())
 
 
-def make_copy(repo, head, dest):
-    """The tree at `head` without claims, written into `dest`. Returns the unread list (symlinks, submodules)."""
-    return floor.export_tree(repo, head, dest, keep=lambda path: not is_claim(path) and not is_agent_config(path))
+def meant(profile):
+    """What is meant to be so in the code of a profile's `pack` and no finding by itself, for the end of a prompt, or ""
+    (D-266): the reviewer and the second look at its findings are told the same (D-267)."""
+    text = packs.PACKS_DIR / profile.pack / "meant.md" if profile is not None and profile.pack else None
+    return text.read_text() if text is not None and text.is_file() else ""
+
+
+def for_pack(prof, pack):
+    """The profile as the calls of `pack` are told it: the entry points and sinks are where an attacker gets in, and another
+    question than the reviewer's own is misled by them (D-262)."""
+    return dataclasses.replace(prof, entry_points=[], sinks=[]) if pack else prof
+
+
+def pack_of(row):
+    """The pack that the run of a log row asked with `--pack`, or None: a profile's `pack` is another thing."""
+    return row.get("pack") if row.get("pack") in PACKS else None
+
+
+def is_spike_code(path):
+    """A file under `spikes/` that is no prose: left out as throwaway code, not as the author's account of the work, so a
+    look at a finding in it may have it (D-267)."""
+    return path.startswith(SPIKES) and not path.lower().endswith(PROSE + RESULTS) and not is_agent_config(path[len(SPIKES):])
+
+
+def make_copy(repo, head, dest, also=()):
+    """The tree at `head` without claims, and with the spike code named in `also`, written into `dest`. Returns the unread
+    list (symlinks, submodules)."""
+    return floor.export_tree(repo, head, dest, keep=lambda path: path in also or not is_claim(path) and not is_agent_config(path))
 
 
 def _git(repo, *args, env=None):
@@ -144,7 +182,7 @@ def _git(repo, *args, env=None):
 
 def changed_files(repo, base, head):
     """Paths changed in `base..head`, sorted, with renames as a delete and an add."""
-    out = _git(repo, "diff", "--name-only", "-z", "--no-renames", base, head)
+    out = _git(repo, "diff", gitrange.EVERY_PATH, "--name-only", "-z", "--no-renames", base, head)
     return sorted(n.decode(errors="surrogateescape") for n in out.split(b"\0") if n)
 
 
@@ -152,7 +190,8 @@ def file_diff(repo, base, head, path, attr_source):
     """One file's change, read so that nothing in the tree can steer it: no external diff, no text converter, the
     tree's attributes ignored (`attr_source` is the empty tree), the path taken literally."""
     env = dict(gitrange.git_env(), GIT_LITERAL_PATHSPECS="1")
-    argv = [f"--attr-source={attr_source}", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]
+    argv = [f"--attr-source={attr_source}", "diff", gitrange.EVERY_PATH, "--no-ext-diff", "--no-textconv", "--no-color",
+            "--no-renames"]
     out = _git(repo, *argv, base, head, "--", path, env=env)
     if BINARY.search(out):   # one NUL byte is enough for git to show nothing: what is text for the rest is shown
         old, new = (_side(repo, rev, path) for rev in (base, head))
@@ -214,26 +253,79 @@ class Left:
     binaries: list = dataclasses.field(default_factory=list)    # nothing to read
 
 
-def range_diff(repo, base, head):
-    """(sections, left): the changed files' diffs as (path, text) pairs, and a `Left` with what is not shown."""
-    names = changed_files(repo, base, head)
+def under(name, paths):
+    """Is the file `name` one of `paths`, or in a folder among them?"""
+    return any(name == path or name.startswith(path + "/") for path in paths)
+
+
+def part_paths(repo, head, named):
+    """The folders and files `named` for a review of a part (T-187, D-261), as the tree at `head` spells them; a ReviewError
+    for one it does not hold, so a mistyped name never leaves a file unread in silence."""
+    env, paths, missing = dict(gitrange.git_env(), GIT_LITERAL_PATHSPECS="1"), [], []
+    for name in named:
+        path = name.removeprefix("./").rstrip("/")
+        plain = path and not name.startswith("/") and not {"", ".", ".."} & set(path.split("/"))
+        if plain and _git(repo, "ls-tree", "-z", head, "--", path, env=env):
+            paths.append(path)
+        else:
+            missing.append(name)
+    if missing:
+        raise ReviewError(f"no such folder or file in the tree at {head[:12]}: {', '.join(map(shown, missing))}")
+    return list(dict.fromkeys(paths))
+
+
+def _left_out(repo, head, name):
+    """The field of `Left` for a file that no call shows whatever is in it, or None: the one rule for `range_diff` and
+    `whole_files`."""
+    if is_claim(name):
+        return "claims"
+    if is_lockfile(name):
+        return "lockfiles"
+    return "unshown" if is_licence_text(repo, head, name) or shipped_by_standard(repo, head, name) else None
+
+
+def tree_files(repo, commit):
+    """{path: (mode, id)} of the files in the tree at `commit`, or None when the repository has no such commit."""
+    try:
+        out = _git(repo, "ls-tree", "-r", "-z", commit)
+    except ReviewError:
+        return None
+    entries = (entry.split(b"\t", 1) for entry in out.split(b"\0") if entry)
+    return {name.decode(errors="surrogateescape"): (about.split()[0].decode(), about.split()[2].decode())
+            for about, name in entries}
+
+
+def whole_files(repo, head, names):
+    """Those of `names`, files of the tree at `head`, that a whole read of it shows, by the rules of `range_diff`."""
+    empty = gitrange.empty_tree(repo)
+    counts = _git(repo, f"--attr-source={empty}", "diff", gitrange.EVERY_PATH, "--no-ext-diff", "--no-textconv", "--no-renames",
+                  "--numstat", "-z", empty, head)
+    binary = {line.split(b"\t", 2)[2].decode(errors="surrogateescape") for line in counts.split(b"\0")
+              if line.startswith(b"-\t")}   # git shows nothing of these; `file_diff` says which are text all the same
+    return [name for name in names if _left_out(repo, head, name) is None
+            and (name not in binary or file_diff(repo, empty, head, name, empty) is not None)]
+
+
+def range_diff(repo, base, head, only=()):
+    """(sections, left): the changed files' diffs as (path, text) pairs, and a `Left` with what is not shown. `only`: the
+    folders and files of a review of a part; nothing else is looked at, counted or measured (D-261)."""
+    names = [name for name in changed_files(repo, base, head) if not only or under(name, only)]
     empty = gitrange.empty_tree(repo)
     sections, left, size = [], Left(), 0
     for name in names:
-        if is_claim(name):
+        reason = _left_out(repo, head, name)
+        if reason == "claims":
             left.claims += 1
             left.spikes += name.startswith(SPIKES)
-        elif is_lockfile(name):
-            left.lockfiles.append(name)
-        elif is_licence_text(repo, head, name) or shipped_by_standard(repo, head, name):
-            left.unshown.append(name)
+        elif reason:
+            getattr(left, reason).append(name)
         elif (text := file_diff(repo, base, head, name, empty)) is None:
             left.binaries.append(name)
         else:
             size += len(text.encode())
             if size > RANGE_BYTES:
                 raise ReviewError(f"the diff of {base[:12]}..{head[:12]} passes {RANGE_BYTES:,} bytes; review a "
-                                  "shorter range")
+                                  "shorter range, or a part with --files")
             sections.append((name, text))
     return sections, left
 
@@ -300,15 +392,24 @@ def left_lines(left):
         ("Changed binary files, not shown; if the code runs or loads one of them, say so:", left.binaries)) if names]
 
 
-ENTRY_HERE, ENTRY_ELSEWHERE, ENTRY_ONLY, ENTRY_DONE = "here", "elsewhere", "only", "done"
+ENTRY_HERE, ENTRY_ELSEWHERE, ENTRY_ONLY, ENTRY_DONE, ENTRY_PART = "here", "elsewhere", "only", "done", "part"
 
 
 def _profile_lines(profile, entry_points=ENTRY_HERE):
     lines = [f"Profile: exposure {profile.exposure}{', a fork of upstream code' if profile.fork else ''}."]
+    if entry_points == ENTRY_PART:   # a review of named files (T-187, D-261)
+        lines.append("This review covers a part of the project: the files shown here, and in its other calls. The rest of "
+                     "the copy is there to follow a value into or out of them; it is not under review.")
+        lines += [f"The profile names a sink, {_sink_name(sink)}: for each call site in the files shown, follow its argument "
+                  "back to where it comes from, and report a finding wherever untrusted text reaches it unescaped or "
+                  "unchecked." for sink in profile.sinks]
     if profile.entry_points:
         if entry_points == ENTRY_DONE:   # a follow-up call (T-111)
             lines.append("Entry points, checked by this review's earlier calls; follow these files' values into "
                          "them only as far as these files need: " + "; ".join(profile.entry_points) + ".")
+        elif entry_points == ENTRY_PART:
+            lines.append("Entry points of the project; follow this part's values into one that is not shown only as far as this "
+                         "part needs: " + "; ".join(profile.entry_points) + ".")
         elif entry_points == ENTRY_ELSEWHERE:
             lines.append("Entry points, checked in a call of their own; follow this part's values into them only as "
                          "far as this part needs: " + "; ".join(profile.entry_points) + ".")
@@ -321,7 +422,7 @@ def prompt(profile, part, others, over, hint_lines=(), left=Left(), prototype=No
     """The user message of one call: the profile, the prototype when the project is a rewrite (D-116), this part's
     diff, what other calls cover, what is too large to show, what is not the project's logic, and the numbered hint
     lines from `hints` (D-118). `entry_points` (D-183): `here` the call checks them beside its part, `elsewhere` a
-    call of their own does, `only` this is that call, with no part."""
+    call of their own does, `only` this is that call, with no part; `part` the review is of named files (D-261)."""
     lines = _profile_lines(profile, entry_points)
     if entry_points == ENTRY_ONLY:
         lines.append("This call has no part of the change. It checks the entry points above: find each one's code in "
@@ -384,10 +485,11 @@ CALL_KINDS = ("range", "whole-tree", "follow-up", "entry-points")
 
 def call_kind(row):
     """The kind of a call logged in `log.jsonl` (T-123): a follow-up, a part of a whole-tree review, or a part of a
-    range review (the split entry-points call of D-183 included). Entry-points calls have a log of their own."""
+    range review (the split entry-points call of D-183 included). Entry-points calls have a log of their own. A call of a
+    review of named files shows whole files, as a whole-tree review's does (D-261)."""
     if row.get("follow_up"):
         return "follow-up"
-    return "whole-tree" if row.get("whole") else "range"
+    return "whole-tree" if row.get("whole") or row.get("paths") else "range"
 
 
 def _logged(st, model, log):
@@ -416,7 +518,7 @@ def measured(st, model, log="log.jsonl", kind=None):
         return round(statistics.median(values)), max(values)
 
     tokens = [{k: row["tokens"].get(k, 0) for k in ("input", "cache_read", "cache_write", "output")} for row in rows]
-    new = figure([t["input"] + t["cache_write"] + t["output"] for t in tokens])
+    new = figure([invoke.new_tokens(t) for t in tokens])
     took = figure([row.get("seconds") or 0 for row in rows])
     spent = figure([t["input"] + t["cache_read"] + t["cache_write"] for t in tokens])
     return Measured(model, len(rows), *new, *spent, *took, kind=of_kind, wanted=kind)
@@ -441,43 +543,77 @@ def prototype_of(profile):
     return repo, sha, f"{pathlib.Path(repo).name} at {profile.prototype_ref}, {sha[:12]}"
 
 
-def plan_calls(repo, base, head, profile, findings, cap=CAP_BYTES, prototype=None):
+def plan_calls(repo, base, head, profile, findings, cap=CAP_BYTES, prototype=None, only=()):
     """Every call of a review of `base..head`: a list of dicts with the part's files, the files other calls show, the
-    prompt and its size, and its hint numbers (`hints`: number to finding id), plus the `Left` of the range. A call's hints are those of its own files; the files too large to show
-    go with the first call, which alone owes them; every other call is told another call reads them (T-122: in a
-    17-call review each call was told to read the same file, and 6 that did not were INCONCLUSIVE although 8 others
-    had read it). `prototype` is the label from `prototype_of`. With several parts and a profile that names
-    entry points, the entry points get a call of their own, last, and the parts are told so (D-183, T-084: in C-12's
-    run 1 every part re-read the same entry points and listed the rest as unexamined). Nothing is run."""
-    sections, left = range_diff(repo, base, head)
+    prompt and its size, and its hint numbers (`hints`: number to finding id), plus the `Left` of the range. A call's
+    hints are those of its own files; the files too large to show go with the first call, which alone owes them; every
+    other call is told another call reads them (T-122: in a 17-call review each call was told to read the same file, and
+    6 that did not were INCONCLUSIVE although 8 others had read it). More of them than `OWED_BYTES` get calls of their
+    own instead (D-255: 2.24 MB is more than the model holds in one call). `to_read` is what a call is told to read, in
+    bytes. `prototype` is the label from `prototype_of`. With several parts and a profile that names entry points, the
+    entry points get a call of their own, last, and the parts are told so (D-183, T-084: in C-12's run 1 every part
+    re-read the same entry points and listed the rest as unexamined). `only`: the folders and files of a review of a part, which
+    has no such call; one of them with nothing to show is a ReviewError (D-261). Nothing is run."""
+    sections, left = range_diff(repo, base, head, only)
+    if bare := [path for path in only if not any(under(name, [path]) for name, _ in sections)]:
+        raise ReviewError("nothing there that a review shows, only prose, lockfiles, licences or binaries: "
+                          + ", ".join(map(shown, bare)))
     parts, over = split(sections, cap)
     files = [name for name, _ in sections]
-    split_entry = len(parts) > 1 and bool(profile.entry_points)
+    sizes = sizes_at(repo, head, over)
+    if held := [name for name in over if sizes.get(name, 0) > HELD_BYTES]:
+        raise ReviewError(f"too large for any call to read ({HELD_BYTES:,} bytes): {', '.join(map(shown, held))}")
+    given = [(part, []) for part in parts]
+    groups = owed_groups(sizes, over, OWED_BYTES)
+    if len(groups) == 1:
+        given[0] = (parts[0], over)
+    elif groups:
+        given = [pair for pair in given if pair[0]] + [([], group) for group in groups]
+    split_entry = len(given) > 1 and bool(profile.entry_points) and not only
+    where = ENTRY_PART if only else ENTRY_ELSEWHERE if split_entry else ENTRY_HERE
     calls = []
-    for i, part in enumerate(parts):
+    for part, owed in given:
         own = list(dict.fromkeys(name for name, _ in part))
-        owed = over if i == 0 else []
         others = [name for name in files if name not in own and name not in owed]
         hint_lines, ids = hints(findings, own + owed)
-        text = prompt(profile, part, others, owed, hint_lines, left, prototype,
-                      ENTRY_ELSEWHERE if split_entry else ENTRY_HERE)
+        text = prompt(profile, part, others, owed, hint_lines, left, prototype, where)
         calls.append({"files": own, "others": others, "over": owed, "prompt": text, "hints": ids,
-                      "diff_bytes": sum(len(t.encode()) for _, t in part), "scope": files})
+                      "diff_bytes": sum(len(t.encode()) for _, t in part), "scope": files,
+                      "to_read": sum(sizes.get(name, 0) for name in owed)})
     if split_entry:
-        others = list(files)   # the first call reads the files too large to show (T-122)
+        others = list(files)   # other calls read the files too large to show (T-122, D-255)
         text = prompt(profile, [], others, [], (), left, prototype, ENTRY_ONLY)
         calls.append({"files": [], "others": others, "over": [], "prompt": text, "hints": {}, "diff_bytes": 0,
-                      "entry_points": True, "scope": files})
+                      "entry_points": True, "scope": files,
+                      "to_read": sum(sizes_at(repo, head, [n for n in profile.entry_points if not is_claim(n)]).values())})
     return calls, left
 
 
-def scratch_copy(repo, head):
-    """A fresh directory holding the claim-free copy; the caller removes it (`cleanup.remove_tree`)."""
+def sizes_at(repo, head, names):
+    """{name: its bytes at `head`} for the files that are there."""
+    return {name: len(data) for name in names if (data := _side(repo, head, name)) is not None}
+
+
+def owed_groups(sizes, over, limit):
+    """The files too large to show in groups of at most `limit` bytes, in path order; a larger file is a group alone."""
+    groups, used = [], 0
+    for name in over:
+        size = sizes.get(name, 0)
+        if not groups or used + size > limit:
+            groups.append([])
+            used = 0
+        groups[-1].append(name)
+        used += size
+    return groups
+
+
+def scratch_copy(repo, head, also=()):
+    """A fresh directory holding the claim-free copy (`make_copy`); the caller removes it (`cleanup.remove_tree`)."""
     scratch = pathlib.Path(tempfile.mkdtemp(prefix="fuguhiki-review-"))
     tree = scratch / "tree"
     tree.mkdir()
     try:
-        unread = make_copy(repo, head, tree)
+        unread = make_copy(repo, head, tree, also)
     except floor.FloorError as exc:
         cleanup.remove_tree(scratch)
         raise ReviewError(str(exc)) from None
@@ -631,7 +767,7 @@ def to_finding(item, model, tree):
         text = ""
     return {"check": "review", "tool": "claude -p", "tool_version": model, "severity": item.get("severity"),
             "file": file, "lines": quote or ["(no quote given)"],
-            "detail": {"category": item.get("category"), "attacker": item.get("attacker"),
+            "detail": {"category": item.get("category"), "attacker": item.get("attacker"),   # a pack may ask for none
                        "explanation": str(item.get("explanation") or "")[:2000],
                        "quoted": bool(quote) and quote[0] in text}}
 
@@ -674,40 +810,106 @@ def _ask(call, model, pack, tree, binds, raw, timeout, claude, wrap):
                                add_dirs=(sandbox.PROTOTYPE,) if binds else ()))
 
 
-def run(st, prof, base, head, model, timeout=900, claude="claude", wrap=_sandboxed):
+class Progress:
+    """What the caller of a review is told while its calls are made, and how much they may use (T-186, D-260). `begins` and
+    `made` do nothing here: the CLI prints. `limit` is in new tokens and holds between calls: a call under way is never
+    cut, and the first one is always made. `stopped` says why the calls ended early, "" when they did not."""
+
+    def __init__(self, limit=None):
+        self.limit, self.used, self.largest, self.failed, self.stopped = limit, 0, 0, 0, ""
+
+    def begins(self, run_id, calls):
+        """`calls` calls of run `run_id` are about to be made."""
+
+    def made(self, row):
+        """A call ended; `row` is its row in the log."""
+
+    def enough(self, row):
+        """Whether the call of `row` is the last one to make although others are left: the next could pass the limit if it
+        used as much as the largest so far, or two in a row ended in an error, which the others would end in too."""
+        new = invoke.new_tokens(row.get("tokens"))
+        self.used, self.largest = self.used + new, max(self.largest, new)
+        self.failed = self.failed + 1 if row["status"] == invoke.ERROR else 0
+        if self.limit is not None and self.used + self.largest > self.limit:
+            self.stopped = f"{self.used:,} of {self.limit:,} new tokens are used, and a call took up to {self.largest:,}"
+        elif self.limit is not None and self.failed > 1:
+            self.stopped = f"{self.failed} calls in a row ended in an error"
+        return bool(self.stopped)
+
+
+def run(st, prof, base, head, model, timeout=900, claude="claude", wrap=_sandboxed, progress=None, files=(), pack=None):
     """Review `base..head` of the profiled repo, or with `base` None the whole tree at `head` (D-112): one call per
     part, findings into the store, a log row per call. Returns the rows. `wrap(tree, command)` makes the sandboxed
-    command; tests pass one without bwrap."""
+    command; tests pass one without bwrap. `files`, with `base` None: only these folders and files of the tree. Such a run
+    covers no commit, so nothing that asks what was reviewed counts it (T-187, D-261). `pack`, one of `PACKS`, asks its own
+    question of those files instead of the reviewer's, and answers no hint (T-188, D-262)."""
     if not invoke.is_full_model_id(model):
         raise ReviewError(f"model must be a full id such as claude-sonnet-5-5, not {model!r} (D-037)")
+    if files and base is not None:
+        raise ReviewError("named files are read as they are at one commit, not over a range (D-261)")
+    if pack is not None and not files:
+        raise ReviewError(f"the pack {pack!r} reads named files, with --files: it is no review of a change or a release (D-262)")
+    system_prompt, schema = load_pack(prof, pack)
     base_sha, head_sha = resolve_range(prof.repo, base, head)
-    commits = covered(prof.repo, None if base is None else base_sha, head_sha)
-    if not commits:
+    paths = part_paths(prof.repo, head_sha, files)
+    commits = [] if paths else covered(prof.repo, None if base is None else base_sha, head_sha)
+    if not commits and not paths:
         raise ReviewError(f"no commit in {base}..{head}")
     proto = prototype_of(prof)
-    calls, left = plan_calls(prof.repo, base_sha, head_sha, prof, st.findings(prof.name), prototype=proto and proto[2])
-    system_prompt, schema = load_pack(prof)
+    calls, left = plan_calls(prof.repo, base_sha, head_sha, for_pack(prof, pack), hinted(st, prof, pack),
+                             prototype=proto and proto[2], only=paths)
     run_id = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3)
-    common = {"run": run_id, "base": base_sha, "head": head_sha, "whole": base is None, "commits": commits,
-              "model": model, "pack": prof.pack or "own",
+    common = {"run": run_id, "base": base_sha, "head": head_sha, "whole": base is None and not paths, "commits": commits,
+              **({"paths": paths} if paths else {}),
+              "model": model, "pack": pack or prof.pack or "own",
               "fuguhiki": __version__, "lockfiles": len(left.lockfiles), "claims_left_out": left.claims,
               "spikes": left.spikes, "binaries": len(left.binaries), "not_shown": len(left.unshown),
               "parts": len(calls), "prototype": proto and proto[2]}
-    span = f"{base_sha[:12]}..{head_sha[:12]}" if base is not None else f"whole tree at {head_sha[:12]}"
-    rows = []
+    span = span_of(common)
     if not calls:   # only claims and lockfiles changed: covered, nothing for the reviewer
         row = dict(common, when=_now(), part=0, status=invoke.OK, verdict="NOTHING", reasons=[], files=0, over=[])
         st.log_review(prof.name, row)
+        (progress or Progress()).made(row)
         return [row]
-    scratch, tree, unread = scratch_copy(prof.repo, head_sha)
+    return _make(st, prof, common, list(enumerate(calls, 1)), left, proto, (system_prompt, schema), span,
+                 timeout, claude, wrap, progress or Progress())
+
+
+def hinted(st, prof, pack):
+    """The findings that a run's calls get their hints from: a pack's calls get none, a scanner's hit is about attackers."""
+    return [] if pack else st.findings(prof.name)
+
+
+def span_of(row):
+    """What the run of a log row read, in words."""
+    if row.get("paths"):
+        return f"{len(row['paths'])} named path(s) at {row['head'][:12]}" + (f", pack {pack_of(row)}" if pack_of(row) else "")
+    return f"whole tree at {row['head'][:12]}" if row.get("whole") else f"{row['base'][:12]}..{row['head'][:12]}"
+
+
+def _entry_first(calls):
+    """The order in which `calls`, pairs of a number and its call, are made: the one over the entry points first. It follows
+    a value across files, which no other call does, and a run that stops at a limit leaves out the last ones (T-195, D-263).
+    The numbers stay: `--resume` and the log know each call by its own."""
+    return sorted(calls, key=lambda pair: not pair[1].get("entry_points"))
+
+
+def _make(st, prof, common, calls, left, proto, pack, span, timeout, claude, wrap, progress, again=""):
+    """Make `calls`, pairs of a part's number and its call, over one copy of the tree at the run's head: findings into the
+    store, a log row per call. `again` is the mark of a resumed run's calls (D-256): in their rows and the names of their
+    events, so the first try's are kept. `progress` is told of each call as it ends and may end the run before the next
+    (D-260). Returns the rows."""
+    run_id, model, rows = common["run"], common["model"], []
+    progress.begins(run_id, len(calls))
+    scratch, tree, unread = scratch_copy(prof.repo, common["head"])
     try:
         binds = _prototype_binds(proto, scratch)
-        for i, call in enumerate(calls, 1):
-            raw = st.review_dir(prof.name) / f"{run_id}-{i}.events.json"
+        for i, call in _entry_first(calls):
+            raw = st.review_dir(prof.name) / f"{run_id}-{i}{again and '-again-' + again}.events.json"
             started = time.monotonic()
-            outcome = _ask(call, model, (system_prompt, schema), tree, binds, raw, timeout, claude, wrap)
+            outcome = _ask(call, model, pack, tree, binds, raw, timeout, claude, wrap)
             status, verdict, reasons = judge(outcome, call["over"], tree, call["others"] + left.unshown + left.binaries,
-                                             scope=None if base is None else call["scope"])
+                                             scope=None if common["whole"] else call["scope"])
             ids, by_severity = [], {s: 0 for s in store.SEVERITIES}
             answered = dict.fromkeys((*VERDICTS, "unanswered", "unknown"), 0)
             if outcome.status == invoke.OK:
@@ -722,9 +924,12 @@ def run(st, prof, base, head, model, timeout=900, claude="claude", wrap=_sandbox
                                                                              or []),
                        tokens=outcome.tokens, seconds=round(time.monotonic() - started),
                        tool_calls=len(outcome.tool_calls), reads_outside=outside(outcome.tool_calls),
-                       unread_in_copy=len(unread), withheld=outcome.withheld, raw=raw.name)
+                       unread_in_copy=len(unread), withheld=outcome.withheld, raw=raw.name, **({"again": again} if again else {}))
             st.log_review(prof.name, row)
             rows.append(row)
+            progress.made(row)
+            if len(rows) < len(calls) and progress.enough(row):
+                break
     finally:
         cleanup.remove_tree(scratch)
     return rows
@@ -740,6 +945,56 @@ def _prototype_binds(proto, scratch):
     except floor.FloorError as exc:
         raise ReviewError(f"prototype copy: {exc}") from None
     return (scratch / "prototype",)
+
+
+# --- a run that broke off goes on (T-171, D-256) ---------------------------------------------------------------------
+
+def resume_calls(st, prof, run_id, model):
+    """(the run's rows, [(part, call)] still to make, what is left out): the parts of run `run_id` that have no row, since it
+    stopped before them, or whose latest row is not OK. One that only left files unread is not among them: `--follow-up`
+    completes it for less. A ReviewError when the run is another model's, not the latest over its commits, no longer
+    plans the same calls, or has nothing to make. Nothing is run."""
+    rows = run_rows(st, prof.name, run_id)
+    first = rows[0]
+    if first["model"] != model:
+        raise ReviewError(f"run {run_id} ran on {first['model']}; it goes on with the same model, not {model}")
+    _check_latest(st, prof.name, rows)
+    proto = prototype_of(prof)
+    pack = pack_of(first)
+    calls, left = plan_calls(prof.repo, first["base"], first["head"], for_pack(prof, pack), hinted(st, prof, pack),
+                             prototype=proto and proto[2], only=first.get("paths") or ())
+    was = (first.get("parts"), first.get("pack"), first.get("prototype"))
+    now = (len(calls), pack or prof.pack or "own", proto and proto[2])
+    changed = [f"{what} {a}, now {b}" for what, a, b in zip(("calls:", "pack:", "prototype:"), was, now) if a != b]
+    for row in rows if calls and not changed else ():   # no call: only claims or lockfiles had changed
+        call = calls[row["part"] - 1]
+        if not row.get("follow_up") and (row["files"], row["diff_bytes"], row["over"]) != (
+                len(call["files"]), call["diff_bytes"], call["over"]):
+            changed.append(f"call {row['part']} holds other files")
+    if changed:
+        raise ReviewError(f"run {run_id} no longer plans as it did ({'; '.join(dict.fromkeys(changed))}): start a new one")
+    latest = {row["part"]: row for row in rows}
+    unread = [part for part, row in latest.items()
+              if row["status"] == invoke.INCONCLUSIVE and _only_unread(row.get("reasons") or [])]
+    todo = [(part, call) for part, call in enumerate(calls, 1)
+            if part not in unread and (part not in latest or latest[part]["status"] != invoke.OK)]
+    if not todo:
+        raise ReviewError(f"run {run_id} has no call to make again" + (
+            f": call {', '.join(map(str, unread))} left files unread, which `--follow-up` completes" if unread else ""))
+    return rows, todo, left
+
+
+def resume(st, prof, run_id, model, timeout=900, claude="claude", wrap=_sandboxed, progress=None):
+    """Make the calls of `resume_calls` as calls of the same run, by hand and never by itself (D-256): the gate reads each
+    part's latest row, and the findings of the first try stay. Returns the new rows."""
+    rows, todo, left = resume_calls(st, prof, run_id, model)
+    first = rows[0]
+    keep = ("run", "base", "head", "whole", "commits", "model", "pack", "lockfiles", "claims_left_out", "spikes",
+            "binaries", "not_shown", "parts", "prototype")
+    common = dict({k: first.get(k) for k in keep}, fuguhiki=__version__,
+                  **({"paths": first["paths"]} if first.get("paths") else {}))
+    return _make(st, prof, common, todo, left, prototype_of(prof), load_pack(prof, pack_of(first)), span_of(first), timeout,
+                 claude, wrap, progress or Progress(), again=secrets.token_hex(3))
 
 
 # --- the follow-up call over the files a call left unread (T-111, D-207) -------------------------------------------
@@ -773,10 +1028,10 @@ def _check_latest(st, name, rows):
         raise ReviewError(f"run {run_id} is not the latest over its commits on {model}: {', '.join(later)} came after")
 
 
-def follow_up_prompt(profile, sections, lines, others, left):
+def follow_up_prompt(profile, sections, lines, others, left, entry_points=ENTRY_DONE):
     """The user message of a follow-up call (T-111, D-207): the files to read with their length, the change in them,
     what other calls covered. The earlier reviewer's own words are never quoted back: they may carry the code's text."""
-    out = _profile_lines(profile, ENTRY_DONE)
+    out = _profile_lines(profile, entry_points)
     out.append("An earlier call of this review left the files below unread. This call completes it: read each of them "
                "in the copy and review it as the system prompt says, starting from its part of the change when one is "
                "shown below.")
@@ -807,10 +1062,11 @@ def follow_up_calls(st, prof, run_id, model, tree):
     _check_latest(st, prof.name, rows)
     base, head = rows[0]["base"], rows[0]["head"]
     proto = prototype_of(prof)
-    calls, left = plan_calls(prof.repo, base, head, prof, [], prototype=proto and proto[2])
+    only = rows[0].get("paths") or ()
+    calls, left = plan_calls(prof.repo, base, head, prof, [], prototype=proto and proto[2], only=only)
     if len(calls) != rows[0]["parts"]:
         raise ReviewError(f"run {run_id} had {rows[0]['parts']} call(s); its range now plans {len(calls)}")
-    sections = range_diff(prof.repo, base, head)[0]
+    sections = range_diff(prof.repo, base, head, only)[0]
     latest = {row["part"]: row for row in rows}
     follow, why_not = [], []
     for part, row in sorted(latest.items()):
@@ -834,7 +1090,8 @@ def follow_up_calls(st, prof, run_id, model, tree):
         lines = {path: len((tree / path).read_bytes().splitlines()) for path in skipped}
         # the part's own files were shown to the call it completes: for this call they are reviewed elsewhere
         others = [name for name in call["files"] + call["others"] if name not in skipped]
-        text = follow_up_prompt(prof, sections, lines, others, left)
+        text = follow_up_prompt(for_pack(prof, pack_of(rows[0])), sections, lines, others, left,
+                                ENTRY_PART if only else ENTRY_DONE)
         follow.append({"part": part, "skipped": skipped, "lines": lines, "others": others, "prompt": text,
                        "bytes": sum((tree / path).stat().st_size for path in skipped),
                        "scope": None if rows[0].get("whole") else call["scope"]})
@@ -844,23 +1101,25 @@ def follow_up_calls(st, prof, run_id, model, tree):
     return rows, follow, left
 
 
-def follow_up(st, prof, run_id, model, timeout=900, claude="claude", wrap=_sandboxed):
+def follow_up(st, prof, run_id, model, timeout=900, claude="claude", wrap=_sandboxed, progress=None):
     """Complete an INCONCLUSIVE run (T-111, D-207): one call per part that left files of the copy unread, over a fresh
     copy at the run's head, judged like any call with those files as ones it must Read. Each row keeps the run's id
     and the part's number, so `Store.review_coverage` reads it in place of the part's earlier row. Returns the rows."""
     if not invoke.is_full_model_id(model):
         raise ReviewError(f"model must be a full id such as claude-sonnet-5-5, not {model!r} (D-037)")
     rows = run_rows(st, prof.name, run_id)
-    system_prompt, schema = load_pack(prof)
+    system_prompt, schema = load_pack(prof, pack_of(rows[0]))
     proto = prototype_of(prof)
     scratch, tree, unread = scratch_copy(prof.repo, rows[0]["head"])
     out = []
     try:
         rows, calls, left = follow_up_calls(st, prof, run_id, model, tree)
+        progress = progress or Progress()
+        progress.begins(run_id, len(calls))
         binds = _prototype_binds(proto, scratch)
         keep = ("run", "base", "head", "whole", "commits", "model", "pack", "lockfiles", "claims_left_out",
                 "spikes", "binaries", "not_shown", "parts", "prototype")
-        common = {k: rows[0].get(k) for k in keep}
+        common = {k: rows[0].get(k) for k in (*keep, *(["paths"] if rows[0].get("paths") else []))}
         for call in calls:
             tag = secrets.token_hex(3)
             raw = st.review_dir(prof.name) / f"{run_id}-{call['part']}-follow-{tag}.events.json"
@@ -884,6 +1143,7 @@ def follow_up(st, prof, run_id, model, timeout=900, claude="claude", wrap=_sandb
                        withheld=outcome.withheld, raw=raw.name)
             st.log_review(prof.name, row)
             out.append(row)
+            progress.made(row)
     finally:
         cleanup.remove_tree(scratch)
     return out

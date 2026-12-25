@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import pathlib
+import re
 import stat
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ import threading
 import unittest
 
 from fuguhiki import cli
-from fuguhiki.own import profile, status, store
+from fuguhiki.own import letter, profile, status, store
 
 PROFILE = """\
 name = "demo"
@@ -37,6 +38,12 @@ class Base(unittest.TestCase):
         st = store.Store(self.root)
         (self.root / "profiles" / "demo.toml").write_text(text or PROFILE.format(repo=self.repo))
         return st
+
+    def record(self, st, line, severity="LOW", category="LOGIC", file="src/a.py", explanation="why\nit matters"):
+        return st.record("demo", {
+            "check": "review", "tool": "claude -p", "tool_version": "m", "severity": severity, "file": file,
+            "lines": [line, "a second line"],
+            "detail": {"category": category, "attacker": "web page", "explanation": explanation}})["id"]
 
 
 class Profiles(Base):
@@ -240,6 +247,160 @@ class Answers(Base):
         self.assertIn("answers from the projects (D-154): 1 real of 1", text)
         self.assertNotIn("synthetic-not-a-secret", text)   # no finding text leaves the store (D-065)
         self.assertNotIn("src/config.py", text)
+
+
+class Show(Base):
+    """`own show` (T-186, D-260): the open findings of one project, for whoever fixes them."""
+
+    def show(self, *extra, name="demo"):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["own", "show", "--profile", name, "--store", str(self.root), *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_every_open_finding_once_by_kind_and_file_the_worst_kind_first(self):
+        st = self.store_with_profile()
+        logic = [self.record(st, f"n = {i}", file=f) for i, f in enumerate(("src/b.py", "src/a.py", "src/b.py"))]
+        secret = st.record("demo", FINDING)["id"]
+        web = self.record(st, "x = 1", severity="MEDIUM", category="WEB")
+        fixed, accepted = self.record(st, "old = 1"), self.record(st, "old = 2")
+        st.set_status("demo", fixed, "fixed", "read")
+        st.set_verdict("demo", accepted, "accepted-risk", "one user")
+        st.set_verdict("demo", logic[0], "real", "fixed in abc1234")
+        for extra in ((), ("--full",)):
+            code, out, _ = self.show(*extra)
+            self.assertEqual(code, 0)
+            self.assertEqual({i: out.count(i) for i in (*logic, secret, web)}, dict.fromkeys((*logic, secret, web), 1))
+            self.assertFalse(fixed in out or accepted in out)
+            self.assertIn("demo: 5 open (HIGH 1, MEDIUM 1, LOW 3) in 3 kind(s)", out)
+            heads = [line for line in out.splitlines() if line and not line.startswith(" ")]
+            self.assertEqual(heads[1:], ["secrets: 1", "WEB: 1", "LOGIC: 3"])
+            self.assertEqual(out.count("  src/b.py\n"), 1)
+            self.assertIn("answered real: fixed in abc1234", out)
+
+    def test_the_explanation_only_with_full(self):
+        st = self.store_with_profile()
+        self.record(st, "y" * 150)
+        _, out, _ = self.show()
+        self.assertIn("y" * 97 + "...\n", out)
+        self.assertFalse("matters" in out or "a second line" in out)
+        _, out, _ = self.show("--full")
+        for text in ("y" * 150, "a second line", "attacker: web page", "      why\n      it matters\n"):
+            self.assertIn(text, out)
+
+    def test_a_control_character_in_a_finding_is_written_out(self):
+        st = self.store_with_profile()
+        self.record(st, "a\x1b[2Jb", file="src/\x1b]0;t\x07.py", explanation="one\x1b[31m\u202etwo\rthree")
+        for extra in ((), ("--full",)):
+            _, out, _ = self.show(*extra)
+            self.assertFalse(set(out) & set("\x1b\x07\r\u202e"), extra)
+            self.assertIn("a\\x1b[2Jb", out)
+
+    def test_nothing_open_and_an_unknown_project(self):
+        self.store_with_profile()
+        self.assertEqual(self.show(), (0, "demo: 0 open\n", ""))
+        code, _, err = self.show(name="nope")
+        self.assertEqual(code, 2)
+        self.assertIn("no profile", err)
+
+
+class Letter(Base):
+    """`own letter` (T-184, D-265): what a project is sent is the list in the store, whole."""
+
+    def letter(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["own", "letter", "--profile", "demo", "--store", str(self.root), *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def filled(self):
+        """A store with three open findings and two closed ones, and the frame of its letter."""
+        st = self.store_with_profile()
+        self.open = [self.record(st, "n = 1", explanation="SECRET WORDS"), st.record("demo", FINDING)["id"],
+                     self.record(st, "x = 1", severity="MEDIUM", category="WEB", file="src/we|rd\n`b\u202e.py")]
+        self.closed = [self.record(st, "old = 1"), self.record(st, "old = 2")]
+        st.set_status("demo", self.closed[0], "fixed", "read")
+        st.set_verdict("demo", self.closed[1], "accepted-risk", "one user")
+        st.set_verdict("demo", self.open[0], "real", "read")
+        path = self.tmp / "letter.md"
+        self.assertEqual(self.letter("--to", str(path))[0], 0)
+        return st, path
+
+    def test_the_frame_lists_every_open_finding_and_no_other(self):
+        st, path = self.filled()
+        text = path.read_text()
+        rows = [line for line in text.splitlines() if re.match(r"\| [0-9a-f]{8}", line)]
+        self.assertEqual([row[2:10] for row in rows], [self.open[i][:8] for i in (1, 2, 0)])   # the worst first
+        self.assertEqual([row.count(" | ") for row in rows], [5, 5, 5])   # a name in the code ends no cell and no line
+        self.assertTrue(text.isascii())
+        self.assertEqual([row.split(" | ")[4] for row in rows], ["scanner (gitleaks)", "read by the reviewer only", "read"])
+        self.assertEqual([row.split(" | ")[5] for row in rows], ["none |", "none |", "real |"])
+        for said in ("SECRET WORDS", "n = 1", "synthetic-not-a-secret", "web page", *(i[:8] for i in self.closed)):
+            self.assertNotIn(said, text)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_the_file_says_who_sends_it_and_nothing_else_does(self):
+        """The sender's folder is on the sender's machine: a frame that names one is wrong for everybody else (D-271)."""
+        self.filled()
+        text = (self.tmp / "letter.md").read_text()
+        self.assertIn("# Handoff from fuguhiki (", text)
+        self.assertIn("commit the result, then remove this file.", text)
+        path = self.tmp / "my_tools_handoff.md"
+        self.assertEqual(self.letter("--to", str(path))[0], 0)
+        text = path.read_text()
+        for said in ("# Handoff from my_tools (", "`make handoff-done FILE=my_tools_handoff.md SHA=<that sha256>`",
+                     "--full` in my_tools's folder", "`demo_handoff.md` in my_tools's root"):
+            self.assertIn(said, text)
+        self.assertNotIn(str(self.tmp), text)
+        for said in ("auditer", "../"):
+            self.assertNotIn(said, letter.HEAD + letter.TAIL)
+
+    def test_a_letter_that_lies_there_is_never_written_over(self):
+        _, path = self.filled()
+        path.write_text("not applied yet")
+        link = self.tmp / "link.md"
+        link.symlink_to(self.tmp / "elsewhere.md")
+        for there in (path, link):
+            code, _, err = self.letter("--to", str(there))
+            self.assertEqual(code, 2)
+            self.assertIn("exists", err)
+        self.assertEqual(path.read_text(), "not applied yet")
+        self.assertFalse((self.tmp / "elsewhere.md").exists())
+
+    def test_the_check_names_what_is_missing_closed_or_empty(self):
+        st, path = self.filled()
+        code, out, _ = self.letter("--check", str(path))
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"[1-9]\d* marked place\(s\) not filled in")
+        done = re.sub(r"\(TO FILL IN: [^)]*\)", "commit 0123456789abcdef0123, sha256 deadbeef...", path.read_text())
+        path.write_text(done)
+        self.assertEqual(self.letter("--check", str(path))[:2], (0, f"{path}: 3 of 3 open finding(s) of demo named\n"))
+        path.write_text(done.replace(self.open[2][:8], "x"))
+        code, out, _ = self.letter("--check", str(path))
+        self.assertEqual(code, 1)
+        self.assertIn(f"open and not in the letter: {self.open[2][:8]}\n", out)
+        self.assertIn("2 of 3", out)
+        path.write_text(done)
+        st.set_status("demo", self.open[1], "fixed", "read")
+        code, out, _ = self.letter("--check", str(path))
+        self.assertEqual(code, 0)   # a letter may say of a finding that it is closed
+        self.assertIn(f"note: in the letter and not open: {self.open[1][:8]}\n", out)
+        self.assertIn("2 of 2", out)
+
+    def test_nothing_open_and_no_file(self):
+        self.store_with_profile()
+        path = self.tmp / "letter.md"
+        self.assertEqual(self.letter("--to", str(path))[0], 2)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.letter("--check", str(path))[0], 2)
+
+    def test_ids_that_begin_alike_are_written_longer(self):
+        rows = [dict(id="abcdef01" + tail, status="open") for tail in ("2345", "2355", "9999")]
+        self.assertEqual(set(letter.short_ids(rows).values()), {"abcdef01234", "abcdef01235", "abcdef01999"})
+        for row in rows:
+            row.update(severity="LOW", file="a.py")
+        # eight digits that fit three findings name none of them
+        self.assertEqual(letter.check("abcdef01 abcdef01234", rows), (["abcdef01235", "abcdef01999"], [], 0))
 
 
 if __name__ == "__main__":

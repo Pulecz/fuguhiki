@@ -28,6 +28,14 @@ VERDICTS = ("real", "not-a-bug", "accepted-risk")   # a project's answer to a fi
 MAX_NOTES = 20   # notes kept per finding, the newest (D-118)
 NOT_RUN = ("failed", "refused")
 REVIEW_STATUSES = ("OK", "INCONCLUSIVE", "ERROR")   # best to worst
+
+
+def run_status(rows):
+    """The worst status among the calls of one run, each read from its latest row, as `Store.review_coverage` does; a run
+    without all of its calls is INCONCLUSIVE at best."""
+    calls = {row.get("part", 0): row["status"] for row in rows}
+    found = [*calls.values(), *(["INCONCLUSIVE"] if len(calls) < rows[0].get("parts", 0) else [])]
+    return max(found, key=REVIEW_STATUSES.index)
 _FIELDS = ("check", "tool", "tool_version", "severity", "file", "lines")
 
 
@@ -411,9 +419,10 @@ class Store:
 
     def log_review(self, name, row, log="log.jsonl"):
         """Append one call's row to the run log (0600); fuzzing keeps a row per target in its own, `fuzz.jsonl`
-        (D-123), the added-package reader a row per package in `reader.jsonl` (D-195), and the entry-points call a
-        row per run in `entry.jsonl` (D-208); coverage reads only `log.jsonl`."""
-        if log not in ("log.jsonl", "fuzz.jsonl", "reader.jsonl", "entry.jsonl"):
+        (D-123), the added-package reader a row per package in `reader.jsonl` (D-195), the entry-points call a row per
+        run in `entry.jsonl` (D-208) and the second look a row per call in `check.jsonl` (D-267); coverage reads only
+        `log.jsonl`."""
+        if log not in ("log.jsonl", "fuzz.jsonl", "reader.jsonl", "entry.jsonl", "check.jsonl"):
             raise StoreError(f"no review log {log!r}")
         fd = os.open(self.review_dir(name) / log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a") as handle:
@@ -425,10 +434,11 @@ class Store:
             return []
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-    def review_coverage(self, name, model=None):
+    def review_coverage(self, name, model=None, unread=()):
         """{commit: status}: per commit the worst status among the calls of the latest run that covered it, each call
         read from its part's latest row, so a follow-up call (T-111, D-207) stands in for the call it completes; with
-        `model`, only runs on that model count (the gate, D-171)."""
+        `model`, only runs on that model count (the gate, D-171). An OK of a run in `unread` counts for nothing
+        (D-257); anything worse still does."""
         runs = {}
         for row in self.reviews(name):
             if model is not None and row.get("model") != model:
@@ -443,6 +453,8 @@ class Store:
             for row in parts.values():
                 for commit in row["commits"]:
                     per_run[commit] = max(per_run.get(commit, "OK"), row["status"], key=REVIEW_STATUSES.index)
+            if rows[0]["run"] in unread:
+                per_run = {commit: status for commit, status in per_run.items() if status != "OK"}
             coverage.update(per_run)
         return coverage
 

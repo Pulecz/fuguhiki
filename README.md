@@ -29,6 +29,11 @@ it. An empty report never means "safe". Cite a result no more strongly than that
   eslint, deno lint) over a project at a commit. `own review` runs the sandboxed reviewer over a commit range or the
   whole tree, `own fuzz` runs a project's cargo-fuzz targets, and `own fast` is a pre-commit pass. `own gate` and
   `own stamp` say whether a release may go out and write a stamp a release check can verify.
+  - A large project can be read in parts (`--files`). `--limit` stops a run between two calls, before it uses more tokens
+    than you allow, and `--resume` goes on with it later.
+  - `own show` prints the open findings, `own check` lets a second call judge them, and `own letter` lists them in a letter
+    to whoever repairs them.
+  - `--pack lost-data` asks another question: how does this code lose a user's data with nobody attacking?
 - **Changes you did not write.** `audit` reviews an upstream commit range behind a deterministic prefilter and
   writes a draft report. `pr` reviews a stranger's pull request in fuguhiki's own mirror before anyone reads or runs
   it.
@@ -47,8 +52,9 @@ sandbox; nothing of it is installed or run.
   packages that were live on npm and PyPI.
 - **Not covered:** Rust crates and Go modules (named in the output), and every other registry.
 
-In the own mode, findings, raw model output and run logs stay in `~/.local/state/fuguhiki/own/`, and the terminal
-shows statuses, counts and finding ids, never finding text. The other mode writes its report where `--out` says.
+In the own mode, findings, raw model output and run logs stay in `~/.local/state/fuguhiki/own/`. The terminal shows
+statuses, counts and finding ids; only `own show` prints what a finding says. The other mode writes its report where
+`--out` says.
 
 ## Which models were measured
 One labelled set: 12 commits, 6 with a planted weakness, 6 without. Each run reads all 12. "Further weaknesses" are
@@ -67,8 +73,11 @@ reports on the 6 commits without a plant, grouped by file and kind; each was rea
 - Sonnet 5.5 and Opus 5.5 were measured before two of the plants were replaced by more serious ones.
 - The set was made and the reports were read by Claude models too.
 - Claude Opus 5.6 reviewed the whole of fuguhiki before its first release and reported about 80 weaknesses, some
-  of them twice. The reviews of the fixes reported 83 more. Each was fixed with a test, or declined with the
-  reason written in `DESIGN.md` (D-229 to D-253). Until then fuguhiki had only reviewed other projects.
+  of them twice. The reviews of the changes since then reported more than 80 others. Each was fixed with a test, or
+  declined with the reason written in `DESIGN.md` (from D-229 on). Until then fuguhiki had only reviewed other projects.
+- `--pack lost-data`, Claude Opus 5.6: on the code of a file manager before six known bugs were fixed, it found four of them.
+- `own check`, Claude Opus 5.6: 18 findings whose truth was known. All 12 real ones were called REAL, and one of the 6 wrong
+  ones was too. Five of those six came from a scanner, so this says little about a wrong claim of the reviewer itself.
 - Not measured: every other model, Claude Sonnet 5.6 and Claude Haiku 5.5 among them. `--model` accepts them; nothing
   here says how well they review.
 

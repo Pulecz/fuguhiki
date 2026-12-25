@@ -149,8 +149,8 @@ def staged(top, env):
     target is checked when it is staged itself (D-213)."""
     base = "HEAD" if _git(top, env, "rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0 else \
         _git(top, env, "hash-object", "-t", "tree", "/dev/null").stdout.decode().strip()
-    out = _git(top, env, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
-               "--diff-filter=d", base).stdout
+    out = _git(top, env, "diff", "--cached", gitrange.EVERY_PATH, "--raw", "-z", "--no-renames", "--no-ext-diff",
+               "--no-textconv", "--diff-filter=d", base).stdout
     fields = out.split(b"\0")
     if fields and fields[-1] == b"":
         fields.pop()
