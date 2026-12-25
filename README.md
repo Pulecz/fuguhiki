@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+  <img src="docs/logo.svg" alt="fuguhiki: a knife and a pufferfish" width="160">
+</picture>
+
 # fuguhiki
 
 A security second look at code that LLM coding sessions wrote and called "tested and working". It runs the scanners
@@ -120,8 +125,9 @@ author's claims and runs in a sandbox, and a release stamp another tool can veri
 `--help` lists its options.
 
 ## Feedback
-Tell us where it misses something or gets in the way: https://git.pulec.foo/fuguhiki/issue-new.html. The form is
-moderated, and no response time is promised.
+Tell us where it misses something or gets in the way, or send a change:
+https://github.com/Pulecz/fuguhiki/issues. `CONTRIBUTING.md` says what helps; no response time is promised. A security
+problem in fuguhiki itself never goes there: `SECURITY.md` names the private form.
 
 ## License
 GPL-3.0-or-later (`LICENSE`).

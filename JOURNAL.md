@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0019 | 2026-12-25 | Where a report goes | this commit | D-269 |
 | 0018 | 2026-12-23 | The limits hold for each part of an answer | this commit | D-253 |
 | 0017 | 2026-12-22 | Limits for every download, and a stop that is only counted | this commit | D-251, D-252 |
 | 0016 | 2026-12-22 | A stop is worked out once | this commit | D-250 |

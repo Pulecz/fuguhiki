@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem in fuguhiki
+    url: https://git.pulec.foo/fuguhiki/issue-new.html
+    about: Report it privately here, never as a public issue.
