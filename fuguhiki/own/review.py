@@ -193,17 +193,23 @@ def file_diff(repo, base, head, path, attr_source):
     argv = [f"--attr-source={attr_source}", "diff", gitrange.EVERY_PATH, "--no-ext-diff", "--no-textconv", "--no-color",
             "--no-renames"]
     out = _git(repo, *argv, base, head, "--", path, env=env)
-    if BINARY.search(out):   # one NUL byte is enough for git to show nothing: what is text for the rest is shown
+    binary = BINARY.search(out)
+    if binary or NOW_RUNS.search(out):   # one NUL byte is enough for git to show nothing: what is text for the rest is shown
         old, new = (_side(repo, rev, path) for rev in (base, head))
         if new is None or not _is_text(new) and not _runs(repo, head, path, new):
             return None
-        # a binary that was replaced is not worth its bytes: then the file is shown as a new one
-        out = _git(repo, *argv, "--text", base if old is None or _is_text(old) else attr_source, head, "--", path, env=env)
+        # A binary that was replaced is not worth its bytes: then the file is shown as a new one. So is one that only got its
+        # right to run: no read ever showed it, and git prints the two modes and nothing of what runs now (D-272).
+        known = old is None or _is_text(old)
+        if known and not binary:
+            return out.decode(errors="backslashreplace")
+        out = _git(repo, *argv, "--text", base if known else attr_source, head, "--", path, env=env)
         out = CONTROLS.sub(lambda m: b"\\x%02x" % m[1][0] + (b"{%d times}" % len(m[0]) if len(m[0]) > 1 else b""), out)
     return out.decode(errors="backslashreplace")
 
 
 BINARY = re.compile(rb"^Binary files .* differ$", re.M)
+NOW_RUNS = re.compile(rb"^new mode 100755$", re.M)   # git's own line: each line of a file has a sign in front
 CONTROLS = re.compile(rb"([\x00-\x08\x0b\x0e-\x1a\x1c-\x1f\x7f])\1*")
 SAMPLE = 200_000
 PROGRAMS = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\0asm")
@@ -319,7 +325,8 @@ def range_diff(repo, base, head, only=()):
             left.spikes += name.startswith(SPIKES)
         elif reason:
             getattr(left, reason).append(name)
-        elif (text := file_diff(repo, base, head, name, empty)) is None:
+        # what was left out at `base` (a licence that runs now) was never shown, so its change alone says too little (D-272)
+        elif (text := file_diff(repo, empty if _left_out(repo, base, name) else base, head, name, empty)) is None:
             left.binaries.append(name)
         else:
             size += len(text.encode())
@@ -683,8 +690,9 @@ def read_whole(outcome, name, tree):
 
 
 def in_copy(path):
-    """A path the reviewer named, as one inside the copy: not absolute, not climbing out of it."""
-    return bool(path) and not path.startswith("/") and ".." not in path.split("/")
+    """A path the reviewer named, as one inside the copy: not absolute, not climbing out of it, and one that the system takes
+    at all (D-272: a NUL in it ended the run of whoever passed it to a program)."""
+    return 0 < len(path) < 4096 and "\0" not in path and not path.startswith("/") and ".." not in path.split("/")
 
 
 def unexamined_in_copy(items, tree):

@@ -248,6 +248,19 @@ class Parse(unittest.TestCase):
             with self.subTest(answer=answer):
                 self.assertEqual(invoke.parse(event_array(result_event(structured=answer)), MODEL, schema).status, status)
 
+    def test_an_answer_holds_nothing_that_a_name_or_a_hash_cannot(self):   # D-272
+        deep = "x\0"
+        for _ in range(400):
+            deep = [deep]
+        said = {"file": "a\0b.py", "findings": [{"evidence": "half \ud800, whole \U0001f600", "n": 3}], "deep": deep}
+        answer = invoke.cleaned(json.loads(json.dumps(said)))
+        self.assertEqual(answer["file"], "a\ufffdb.py")
+        self.assertEqual(answer["findings"], [{"evidence": "half \ufffd, whole \U0001f600", "n": 3}])
+        self.assertNotIn("\\u0000", json.dumps(answer))
+        self.assertEqual([invoke.cleaned(value) for value in (None, "\0", 3, [])], [None, "\ufffd", 3, []])
+        out = invoke.parse(event_array(result_event(structured={"verdict": "a\0\udfff"})), MODEL, SCHEMA)
+        self.assertEqual((out.status, out.answer), (invoke.OK, {"verdict": "a\ufffd\ufffd"}))
+
     def test_not_json(self):
         self.assertEqual(invoke.parse("[" * 200_000, MODEL).status, invoke.ERROR)   # nested past what Python reads
         out = invoke.parse("not json at all", MODEL)

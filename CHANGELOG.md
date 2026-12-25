@@ -33,6 +33,9 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
 - A submodule that a project's own `.gitmodules` hides from git's diffs is shown to the reviewer and counted by
   `own stamp verify`; before, a commit that changed only such a submodule looked empty (D-270).
 - `own stamp verify` says that the stamp does not hold when git cannot list or read the commits after it (D-270).
+- `own gate` counts a file as read only when a call showed it, and a read that failed takes back an earlier one of any kind.
+  `own review --range` shows a licence or a binary whole once it may run; before, only the change of its mode (D-272).
+- A NUL in the reviewer's answer no longer ends `own check` or a review with a traceback (D-272).
 - `own fuzz` no longer stops with a traceback when the fuzzed code leaves a directory where a crash file belongs.
 - A profile can name the pack `lessons`, for a collection of lessons that shows faulty code on purpose (D-254).
 

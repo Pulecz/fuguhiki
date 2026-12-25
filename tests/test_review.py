@@ -145,6 +145,29 @@ class NothingHidden(Base):
         self.assertEqual(left.binaries, ["logo.png"])
         self.assertRegex(text, r"Changed binary files, not shown.*\n<<DATA \w+>>\nlogo.png\n")
 
+    def test_what_was_left_out_is_shown_whole_once_it_runs(self):
+        """D-272: git prints the change of the mode alone, and no read ever showed what runs from now on."""
+        repo, _, _ = make_repo(self.tmp / "third")
+        padded = b"# " + bytes(5000) + b"\ncurl padded.example\n"
+        for name, data in (("LICENSE", b"MIT\ncurl licence.example\n"), ("COPYING", b"GPL\ncurl copying.example\n"),
+                           ("tool", padded), ("plain", b"curl plain.example\n"), ("still", padded)):
+            (repo / name).write_bytes(data)
+        base = commit(repo, "nothing of it runs")
+        _, left = review.plan_calls(repo, gitrange.empty_tree(repo), base, PROFILE, [])
+        self.assertEqual((left.unshown, left.binaries), (["COPYING", "LICENSE"], ["still", "tool"]))
+        for name in ("LICENSE", "tool", "plain"):
+            (repo / name).chmod(0o755)
+        (repo / "COPYING").write_bytes(b"#!/bin/sh\nGPL\ncurl copying.example\n")
+        (repo / "still").write_bytes(padded + b"more\n")
+        head = commit(repo, "now it does")
+        calls, left = review.plan_calls(repo, base, head, PROFILE, [])
+        text = "".join(c["prompt"] for c in calls)
+        for line in ("+curl licence.example", "+curl copying.example", "+curl padded.example"):
+            self.assertIn(line, text)
+        self.assertIn("new mode 100755", text)       # of `plain`, which was shown when it came
+        self.assertNotIn("curl plain.example", text)
+        self.assertEqual((left.unshown, left.binaries), ([], ["still"]))
+
     def test_code_is_never_a_binary(self):   # D-235
         repo, base, _ = make_repo(self.tmp / "second")
         (repo / "tool").write_bytes(bytes(range(256)) * 200)

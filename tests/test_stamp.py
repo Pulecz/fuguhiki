@@ -312,6 +312,36 @@ class InParts(Base):
         self.write("a script with one NUL byte", **{"tool/run.sh": b"#!/bin/sh\n# \0\nid\n"})
         self.assertIn("takes: tool/run.sh", self.unmet())
 
+    def test_a_file_that_no_read_showed_is_not_read_when_it_runs(self):
+        """D-272: the read left it out as a licence or a binary, and the range over the change shows its new mode alone."""
+        padded = b"# " + bytes(5000) + b"\nid\n"
+        fourth = self.write("fourth", **{"LICENSE": "MIT\nid\n", "bin/pad": padded})
+        self.part("app", "tool", "bin", head=fourth)
+        self.assertEqual(self.unmet(), "")
+        for name in ("LICENSE", "bin/pad"):
+            (self.repo / name).chmod(0o755)
+        fifth = self.write("fifth")
+        self.ranged(fourth, fifth)
+        self.assertIn("2 file(s) that no part held, by the names `own review --files` takes: LICENSE, bin", self.unmet())
+        self.part("LICENSE", "bin", head=fifth)
+        self.assertEqual(self.unmet(), "")
+
+    def test_a_failed_read_takes_back_what_a_range_showed(self):
+        """D-272: the ranges were added up after all runs, so one before the failed read brought its file back."""
+        self.part("app", "tool")
+        fourth = self.write("fourth", **{"tool/new.py": "n = 1\n"})
+        self.ranged(self.third, fourth, run="first range")
+        self.assertEqual(self.unmet(), "")
+        self.part("tool/new.py", head=fourth, status_="ERROR", run="failed")
+        self.assertIn("takes: tool/new.py", self.unmet())
+        self.assertIn("the part read by failed does not count", self.unmet())
+        self.ranged(self.third, fourth, run="later range")
+        self.assertEqual(self.unmet(), "")
+        self.part("tool/new.py", head=fourth, status_="ERROR", run="failed")   # gone on with after that range, and failed again
+        self.assertIn("takes: tool/new.py", self.unmet())
+        self.part("tool/new.py", head=fourth, run="failed")
+        self.assertEqual(self.unmet(), "")
+
     def test_a_name_with_control_characters_is_escaped(self):
         self.part("app", "tool")
         self.write("odd", **{"odd\x1b[2J.py": "x = 1\n"})

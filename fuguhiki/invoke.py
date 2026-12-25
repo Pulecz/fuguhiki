@@ -301,6 +301,25 @@ def parse(stdout, model, schema=None):
     return dataclasses.replace(_judged(events, model, schema), stopped=_stopped(events))
 
 
+ODD = re.compile("[\0\ud800-\udfff]")
+
+
+def cleaned(answer):
+    """The answer with no character left that a file name, a program's argument or a hash cannot hold (D-272): a NUL, or
+    half of a pair, which JSON can spell. The code under review can ask the model for one. A loop and no recursion, since
+    how deep an answer goes is not ours to say."""
+    box = [answer]
+    todo = [box]
+    while todo:
+        holder = todo.pop()
+        for key, value in list(holder.items() if isinstance(holder, dict) else enumerate(holder)):
+            if isinstance(value, str):
+                holder[key] = ODD.sub("\ufffd", value)
+            elif isinstance(value, (dict, list)):
+                todo.append(value)
+    return box[0]
+
+
 def _judged(events, model, schema):
     notices = _safeguard_notices(events)
     calls, lines, paths = tool_calls(events), lines_read(events), paths_read(events)
@@ -324,7 +343,7 @@ def _judged(events, model, schema):
         reasons.append(f"result is_error with subtype {result.get('subtype')!r}" + (f": {said}" if said else ""))
     if billed != [model]:
         reasons.append(f"billed {billed or 'nothing'}, not the requested {model!r} (D-031)")
-    answer = result.get("structured_output")
+    answer = cleaned(result.get("structured_output"))
     if answer is None:
         reasons.append("result has no structured_output")
     elif not fits(answer, schema or {}):   # the CLI checks it too; every reader of an answer relies on it (D-240)

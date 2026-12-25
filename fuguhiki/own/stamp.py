@@ -78,41 +78,58 @@ class Parts:
         return not self.unheld and not self.changed
 
 
+def _shown(repo, head, files, known):
+    """Those of `files`, (path, entry) pairs of the tree at `head`, that a read of them shows: a licence or a binary is left out
+    of every call, so no read holds it (D-272). `known` keeps the answers, since they hang on the pair alone."""
+    new = [pair for pair in files if pair not in known]
+    if new:
+        names = set(review.whole_files(repo, head, [path for path, _ in new]))
+        known.update({pair: pair[0] in names for pair in new})
+    return {pair for pair in files if known[pair]}
+
+
 def in_parts(st, prof, sha):
     """The tree at `sha` against all that the reviewer on the release model was shown, file by file (T-189, D-261), or None
     when no run was over named files. A whole read and a part show a file as it is at their commit. A range shows what differs
     between its two commits, so its new side is read where the old one was read, or was not there. Counting commits instead
-    would pass a file that was read after a line was taken out of it and before the line came back."""
-    runs = {}
-    for row in st.reviews(prof.name):
+    would pass a file that was read after a line was taken out of it and before the line came back. A read that failed takes back
+    what earlier ones, a range too, had read of the same files (D-272)."""
+    runs = {}   # {run: (the number of its first row, of its last one, its rows)}
+    for number, row in enumerate(st.reviews(prof.name)):
         if row.get("model") == RELEASE_MODEL and review.pack_of(row) is None:
-            runs.setdefault(row["run"], []).append(row)
-    if not any(rows[0].get("paths") for rows in runs.values()):
+            began, _, rows = runs.get(row["run"], (number, number, []))
+            runs[row["run"]] = began, number, [*rows, row]
+    if not any(rows[0].get("paths") for _, _, rows in runs.values()):
         return None
-    count, read, ranges, broken, at = 0, set(), [], {}, {}   # read: (path, entry); at: {path: (commit, entry)}
-    for run, rows in runs.items():
+    lost, broken, good, known = {}, {}, [], {}   # lost: {(path, entry): the last row of a run that failed over it}
+    for run, (began, ended, rows) in runs.items():
         first, status = rows[0], store.run_status(rows)
         paths, tree = first.get("paths"), review.tree_files(prof.repo, first["head"])
-        if paths:
-            files = {(path, entry) for path, entry in (tree or {}).items() if review.under(path, paths)}
-            if status == "OK" and tree is not None:
-                count, read = count + 1, read | files
-                at |= {path: (first["head"], entry) for path, entry in files}
-            else:   # a later read that failed takes back an earlier one, as with commits
-                read -= files
-                at = {path: (head, entry) for path, (head, entry) in at.items() if (path, entry) not in files}
-                broken[run] = status if tree is not None else "its commit is not in this repository", paths
-        elif status == "OK" and tree is not None:
-            if first.get("whole"):
-                read |= set(tree.items())
-                at |= {path: (first["head"], entry) for path, entry in tree.items()}
-            elif (old := review.tree_files(prof.repo, first["base"]) if first.get("base") else None) is not None:
-                ranges.append((old, tree))
+        if status == "OK" and tree is not None:
+            good.append((began, first, tree))
+        elif paths:   # what failed after a file was read takes that read back, as with commits
+            broken[run] = status if tree is not None else "its commit is not in this repository", paths
+            lost |= {pair: max(ended, lost.get(pair, -1)) for pair in (tree or {}).items() if review.under(pair[0], paths)}
+    count, read, ranges, at = 0, set(), [], {}   # read: (path, entry); at: {path: (commit, entry)}
+    for began, first, tree in good:
+        head, paths, old = first["head"], first.get("paths"), {}
+        if not paths and not first.get("whole"):
+            old = review.tree_files(prof.repo, first["base"]) if first.get("base") else None
+            if old is None:
+                continue
+        held = {pair for pair in tree.items() if (not paths or review.under(pair[0], paths)) and old.get(pair[0]) != pair[1]
+                and lost.get(pair, -1) < began}
+        held = _shown(prof.repo, head, held, known)
+        if paths or first.get("whole"):
+            count, read = count + bool(paths), read | held
+            at |= {path: (head, entry) for path, entry in held}
+        else:
+            ranges.append((old, held))
     size = -1
     while size < len(read):   # a range can start where another one ended
         size = len(read)
         for old, new in ranges:
-            read |= {(path, entry) for path, entry in new.items() if path not in old or (path, old[path]) in read}
+            read |= {(path, entry) for path, entry in new if path not in old or (path, old[path]) in read}
     here = review.tree_files(prof.repo, sha)
     held = [path for path, entry in here.items() if (path, entry) in read]
     rest = review.whole_files(prof.repo, sha, [path for path, entry in here.items() if (path, entry) not in read])

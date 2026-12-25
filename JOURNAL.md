@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0021 | 2026-12-25 | Only what was shown was read | this commit | D-272; D-261 |
 | 0020 | 2026-12-25 | fuguhiki 0.5.15: large projects, a second look, and a submodule that hid | this commit | D-254 to D-257, D-260 to D-267, D-270, D-271 |
 | 0019 | 2026-12-25 | Where a report goes | this commit | D-269 |
 | 0018 | 2026-12-23 | The limits hold for each part of an answer | this commit | D-253 |

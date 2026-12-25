@@ -54,6 +54,14 @@ class Check(base.Base):
         row = next(r for r in self.st.findings("demo") if r["id"] == (fid or self.ids[0]))
         return check.notes(row)[-1], row
 
+    def test_a_name_that_no_system_takes_ends_nothing(self):
+        """A row stored before D-272: `git` was started with it, which Python refuses with an error nobody caught."""
+        for name in ("app/a\0b.py", "a" * 200_000):
+            fid = self.finding(file=name)
+            parts, moved = check.plan(self.st, self.prof, [fid, *self.ids])
+            self.assertEqual([len(part.rows) for part in parts], [1])
+            self.assertEqual([(row["id"], "holds no such file" in why) for row, why in moved], [(fid, True)])
+
     def test_an_answer_is_a_note_and_changes_no_status(self):
         for answer in ({}, {"answer": "WRONG", "severity": "NONE", "lines": DEFENCE, "reason": "it is a fixed list"}):
             rows, moved = self.run_check(answers(answer), ids=self.ids)
