@@ -6,3 +6,4 @@ accept	path	fuguhiki/sandbox.py	9	the sandbox's own home directories inside its 
 accept	path	tests/test_review.py	1	a planted read of the sandbox's home (sandbox.HOME) outside the reviewed tree
 read-through	df80931f2d8f	2026-12-25
 read-through	29ba05983a28	2026-12-30
+read-through	5bdfd96b4ecf	2026-12-30
