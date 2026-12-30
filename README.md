@@ -28,7 +28,8 @@ site: 2 open (HIGH 1, MEDIUM 1) in 1 kind(s)
     9113938fdf7b5a5c MEDIUM   expression at line 11: "github.event.issue.title" is potentially untrusted. avoid using it...
 ```
 `own review` is the second half: a model reads the code for what no scanner knows. It uses tokens, and `--plan` says how many
-first.
+first. [One such look, from the report to the repair](docs/in-practice.md): what it found in llm_slop_rules, what it cost, and
+what it does not show.
 
 ## Start
 From the AUR, the package `fuguhiki`; it brings the scanners and the command `fuguhiki`. Or run it from a checkout:
