@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 from fuguhiki import cli, gitrange
-from fuguhiki.own import stamp, status, store
+from fuguhiki.own import review, stamp, status, store
 
 MODEL = stamp.RELEASE_MODEL
 OTHER = "claude-sonnet-5-5"
@@ -243,8 +243,7 @@ class InParts(Base):
     def test_a_file_that_changed_since_needs_the_range(self):
         self.part("app", "tool")
         fourth = self.write("fourth", **{"tool/a.py": "a = 2\n"})
-        self.assertIn(f"1 file(s) changed after they were read: `own review --range` for {self.third[:12]}..{fourth[:12]}",
-                      self.unmet())
+        self.assertIn(f"1 file(s) changed after they were read\n  `own review --unread --pin {fourth[:12]}` reads these", self.unmet())
         self.ranged(self.third, fourth, status_="ERROR", run="bad")
         self.assertIn("changed after they were read", self.unmet())
         self.ranged(self.third, fourth)
@@ -296,7 +295,7 @@ class InParts(Base):
         self.part("app", "tool")
         git(self.repo, "checkout", "-q", "--orphan", "new")
         new = self.write("all of it", **{"tool/a.py": "a = 1  # no name here\n"})
-        self.assertIn(f"`own review --range` for {self.third[:12]}..{new[:12]}", self.unmet())
+        self.assertEqual(stamp.unread(self.st, self.prof, new), {"tool/a.py": self.third})
         self.ranged(self.third, new)
         self.assertEqual(self.unmet(), "")
 
@@ -340,6 +339,85 @@ class InParts(Base):
         self.part("tool/new.py", head=fourth, status_="ERROR", run="failed")   # gone on with after that range, and failed again
         self.assertIn("takes: tool/new.py", self.unmet())
         self.part("tool/new.py", head=fourth, run="failed")
+        self.assertEqual(self.unmet(), "")
+
+    def calls(self, *calls, head=None, run="by call", bases=None, parts=None, paths=None):
+        """A run whose rows name their files: `calls` are (status, files) or (status, files, {more keys})."""
+        for number, (status_, files, *more) in enumerate(calls, 1):
+            self.st.log_review("demo", {
+                "run": run, "when": "2026-12-27T00:00:00Z", "base": "4b825dc", "head": head or self.third, "whole": False,
+                "paths": paths or [name for call in calls for name in call[1]], "commits": [], "status": status_, "shown": files,
+                "files": len(files), "over": [], "not_shown": 0, "model": MODEL, "pack": "own", "part": number,
+                "parts": parts or len(calls), **({} if bases is None else {"bases": bases}), **(more[0] if more else {})})
+
+    def test_a_finished_call_counts_for_its_files_alone(self):
+        """T-237, D-287: a run that met its limit or had a failed call is not lost as a whole."""
+        self.calls(("OK", ["app/server.py", "tool/a.py"]), ("ERROR", ["app/other.py"]), parts=3,
+                   paths=["app", "tool"])                             # the third call, with tool/b.py, was never made
+        self.assertIn("2 file(s) that no part held, by the names `own review --files` takes: app/other.py, tool/b.py", self.unmet())
+        self.assertIn("the part read by by call counts for 1 of its 3 calls, the others failed or were not made; `own review "
+                      "--resume by call`", self.unmet())
+        self.part("app/other.py", "tool/b.py")
+        self.assertEqual(self.unmet(), "")                            # the unfinished run is not asked for any more
+
+    def test_a_failed_call_takes_back_its_own_files_and_one_not_made_none(self):
+        self.part("app", "tool")
+        self.calls(("OK", ["app/server.py"]), ("ERROR", ["tool/a.py"]), parts=3, paths=["app", "tool"])
+        self.assertIn("1 file(s) that no part held, by the names `own review --files` takes: tool/a.py", self.unmet())
+
+    def test_a_follow_up_ends_the_call_that_it_completes(self):
+        self.part("app")
+        self.calls(("OK", ["tool/a.py"]), ("INCONCLUSIVE", ["tool/b.py"]))
+        self.assertIn("takes: tool/b.py", self.unmet())
+        row = {k: v for k, v in self.st.reviews("demo")[-1].items() if k != "shown"}
+        self.st.log_review("demo", dict(row, status="OK", follow_up="abc", files=1))
+        self.assertEqual(self.unmet(), "")
+
+    def test_unread_names_the_commit_at_which_each_file_was_last_read(self):
+        self.part("app", "tool")
+        fourth = self.write("fourth", **{"tool/a.py": "a = 2\n", "tool/b.py": "b = 2\n"})
+        self.part("tool/a.py", head=fourth)
+        self.write("fifth", **{"tool/a.py": "a = 3\n", "app/new.py": "n = 1\n", "docs/plan.md": "a plan\n"})
+        self.assertEqual(stamp.unread(self.st, self.prof, "HEAD"),
+                         {"app/new.py": None, "tool/a.py": fourth, "tool/b.py": self.third})
+        self.assertIn("  1 file(s) that no part held, by the names `own review --files` takes: app/new.py\n"
+                      "  2 file(s) changed after they were read\n  `own review --unread --pin ", self.unmet())
+
+    def test_unread_goes_on_from_a_whole_read_too(self):
+        self.reviewed()
+        self.assertEqual(stamp.unread(self.st, self.prof, "HEAD"), dict.fromkeys(("app/other.py", "tool/a.py", "tool/b.py")))
+
+    def test_unread_with_nothing_to_read_or_to_go_on_from_says_so(self):
+        with self.assertRaisesRegex(review.ReviewError, "no review of demo on .* to go on from"):
+            stamp.unread(self.st, self.prof, "HEAD")
+        self.part("app", "tool")
+        with self.assertRaisesRegex(review.ReviewError, "every file that a review shows was read as it is"):
+            stamp.unread(self.st, self.prof, "HEAD")
+
+    def test_what_unread_showed_counts_where_its_old_side_was_read(self):
+        self.part("app", "tool")
+        fourth = self.write("fourth", **{"tool/a.py": "a = 2\n", "app/new.py": "n = 1\n"})
+        self.calls(("OK", ["app/new.py", "tool/a.py"]), head=fourth, bases={self.third: ["tool/a.py"]})
+        self.assertEqual(self.unmet(), "")
+        self.part("tool/a.py", status_="ERROR", run="later")          # at the old commit: the change alone says too little now
+        self.assertIn("1 file(s) that no part held, by the names `own review --files` takes: tool/a.py", self.unmet())
+
+    def test_unread_since_a_commit_that_is_gone_counts_for_the_whole_files_alone(self):
+        self.part("app", "tool")
+        fourth = self.write("fourth", **{"tool/a.py": "a = 2\n", "app/new.py": "n = 1\n"})
+        self.calls(("OK", ["app/new.py", "tool/a.py"]), head=fourth, bases={"e" * 40: ["tool/a.py"]})
+        self.assertNotIn("that no part held", self.unmet())
+        self.assertIn("1 file(s) changed after they were read", self.unmet())
+
+    def test_a_failed_call_over_the_entry_points_is_made_again(self):
+        self.part("app", "tool")
+        fourth = self.write("fourth", **{"tool/a.py": "a = 2\n"})
+        for run, status_, says in (("bad", "ERROR", "the call over the entry points of bad is ERROR: `own review --resume bad`"),
+                                   ("good", "OK", "")):
+            self.calls(("OK", ["tool/a.py"]), (status_, [], {"entry_points": True}), head=fourth, run=run,
+                       bases={self.third: ["tool/a.py"]})
+            self.assertIn(says, self.unmet())
+            self.assertNotIn("--unread", self.unmet())
         self.assertEqual(self.unmet(), "")
 
     def test_a_name_with_control_characters_is_escaped(self):

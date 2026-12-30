@@ -7,3 +7,6 @@ text = "Vibecoded: pulec had it written by LLMs. It may contain hallucinated con
 
 [issues]
 url = "https://github.com/Pulecz/fuguhiki/issues"
+
+[mirror]
+url = "https://github.com/Pulecz/fuguhiki"

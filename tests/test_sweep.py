@@ -5,6 +5,7 @@ without `review_from` left to the floor, a range held after an INCONCLUSIVE run 
 repos are built at test time; the floor is faked and the reviewer is a stub, so no tool or model runs."""
 import argparse
 import contextlib
+import fcntl
 import io
 import pathlib
 import shutil
@@ -217,6 +218,16 @@ class Command(Base):
             rc = cli._sweep(self.args(review=True, model=MODEL))
         self.assertEqual((rc, run.call_count), (0, 1))
         self.assertIn("spent: 5,000 of 300,000", out.getvalue())
+
+    def test_a_sweep_reviews_nothing_beside_another_run(self):
+        """T-243, D-293: its floor and its plan make no call and run; between two reviews nobody else gets in."""
+        self.write_profile("p", extra="sweep = true\n")
+        with open(self.st.root / "claude.lock", "w") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            rc, out, err, calls = self.run_cli(review=True, model=MODEL)
+        self.assertEqual((rc, calls), (2, 0))
+        self.assertIn("review plan:", out)
+        self.assertIn("no call made: another run is making calls now", err)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ a coding session never runs by itself, then a separate `claude -p` reviewer that
 and keeps every finding in a private store on your machine. It also reviews changes in projects you do not control.
 
 It was vibecoded: pulec had it written by Claude Opus 5.6, Claude Opus 5.5 and Claude Opus 4.8, following
-[llm_slop_rules](https://git.pulec.foo/llm_slop_rules). No human wrote it line by line. Treat it as potentially
+[llm_slop_rules](https://github.com/Pulecz/llm_slop_rules). No human wrote it line by line. Treat it as potentially
 dangerous: it may contain hallucinated code.
 
 **It has not earned trust yet.** Its reviewers were measured on a few labelled sets by the same model family that wrote

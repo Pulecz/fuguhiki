@@ -11,6 +11,7 @@ The reviewer (D-109) also keeps, per project under `reviews/<name>/`, each call'
 row per call. A commit's coverage is the worst status of the latest run that covered it; a commit not OK makes
 `review` a check that did not run, which the gate counts (D-059, D-063).
 """
+import contextlib
 import datetime
 import fcntl
 import functools
@@ -25,6 +26,7 @@ from fuguhiki.own import profile as profile_mod
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
 STATUSES = ("open", "fixed", "accepted")
 VERDICTS = ("real", "not-a-bug", "accepted-risk")   # a project's answer to a finding it was sent (D-154)
+SHORT = 8   # hex digits of an id in a letter; fewer name nothing
 MAX_NOTES = 20   # notes kept per finding, the newest (D-118)
 NOT_RUN = ("failed", "refused")
 REVIEW_STATUSES = ("OK", "INCONCLUSIVE", "ERROR")   # best to worst
@@ -41,6 +43,48 @@ _FIELDS = ("check", "tool", "tool_version", "severity", "file", "lines")
 
 class StoreError(RuntimeError):
     """The store cannot be used as asked (a root inside a repo, a bad finding, an unknown id)."""
+
+
+class BusyError(StoreError):
+    """Another run makes model calls on this computer now, and two of them never do at once (D-293)."""
+
+
+_making = set()   # the lock files that this process holds: a sweep holds one while its reviews ask for it again
+
+
+@contextlib.contextmanager
+def calls_alone(root, what):
+    """Everything that makes model calls, for whatever project, holds this one lock while it does (T-243, D-293). It is asked for
+    before anything is copied or called, and never waited for: a session that waits for hours looks like one that hangs. The
+    system gives it back when the process ends, however it ends. The file stays and names its last holder, for the refusal."""
+    path = pathlib.Path(root).resolve() / "claude.lock"
+    if path in _making:
+        yield
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BusyError(f"no call made: {handle.read(500).strip() or 'another run'} is making calls now, and model calls run one "
+                            "after another (D-293). Start this again when that has ended") from None
+        handle.truncate(0)
+        handle.write(f"{what} (process {os.getpid()}, since {datetime.datetime.now():%Y-%m-%d %H:%M})\n")
+        handle.flush()
+        _making.add(path)
+        try:
+            yield
+        finally:
+            _making.discard(path)
+
+
+def one_run(run):
+    """`run(st, prof, ...)` makes model calls: it holds `calls_alone` while it does."""
+    @functools.wraps(run)
+    def alone(st, prof, *args, **kwargs):
+        with calls_alone(st.root, f"a read of {prof.name}"):
+            return run(st, prof, *args, **kwargs)
+    return alone
 
 
 def default_root(env=None):
@@ -213,7 +257,7 @@ class Store:
                     merged[k] = newest[k]
                 merged["advisories"] = sorted(set().union(*(advisory_key(r)[1] for r in group)))
                 merged["status"], merged["reason"] = source["status"], source["reason"]
-                for k in ("verdict", "verdict_reason", "verdict_date"):
+                for k in ("verdict", "verdict_reason", "verdict_date", "fixed_in"):
                     merged.pop(k, None)
                     if answered and k in source:
                         merged[k] = source[k]
@@ -235,6 +279,18 @@ class Store:
         return next((r for r in rows if r["id"] == fid), None) or \
             next((r for r in rows if fid in r.get("merged", ())), None)
 
+    def _named(self, name, rows, fid):
+        """The row that a letter means: by its id, or by the first digits of it, as `own letter` writes them."""
+        row = self._find(rows, fid)
+        if row is None and len(fid) >= SHORT:
+            fits = [r for r in rows if r["id"].startswith(fid)]
+            if len(fits) > 1:
+                raise StoreError(f"{fid} fits {len(fits)} findings of {name}: {', '.join(r['id'] for r in fits)}")
+            row = fits[0] if fits else None
+        if row is None:
+            raise StoreError(f"no finding {fid} for {name}")
+        return row
+
     @_alone
     def set_status(self, name, fid, status, reason=""):
         if status not in STATUSES:
@@ -249,29 +305,46 @@ class Store:
         self._save(name, rows)
         return row
 
+    def set_verdict(self, name, fid, verdict, reason="", fixed_in=""):
+        """`set_verdicts` for one finding; its row."""
+        return self.set_verdicts(name, [fid], verdict, reason, fixed_in)[0]
+
     @_alone
-    def set_verdict(self, name, fid, verdict, reason=""):
-        """Record a project's answer to a finding it was sent (D-154). `not-a-bug` and `accepted-risk` also accept the
-        finding, the reason prefixed with the answer (D-059 needs the reason); `real` leaves the status to the next
-        review of the fix (D-110)."""
+    def set_verdicts(self, name, fids, verdict, reason="", fixed_in=""):
+        """Record a project's answer to findings it was sent (D-154), one answer for all of `fids` or, when one of them
+        is unknown, for none. `not-a-bug` and `accepted-risk` also accept the finding, the reason prefixed with the
+        answer (D-059 needs the reason); `real` leaves the status to the next review of the fix (D-110). `fixed_in` is
+        the whole hash of the commit that repairs them; an answer without one takes an earlier one back. With one an
+        accepted finding is open again, its reason kept as a note: only an open one is closed by a later read, or said to
+        be there still (D-292). Without one it stays accepted, for the owner may accept what is real."""
         if verdict not in VERDICTS:
             raise StoreError(f"answer {verdict!r} is not one of {', '.join(VERDICTS)}")
         if verdict != "real" and not reason.strip():
             raise StoreError(f"a {verdict} answer needs a written reason (D-059)")
-        rows = self.findings(name)
-        row = self._find(rows, fid)
-        if row is None:
-            raise StoreError(f"no finding {fid} for {name}")
-        row.update(verdict=verdict, verdict_reason=reason.strip(), verdict_date=_now())
-        if verdict != "real":
-            row["status"], row["reason"] = "accepted", f"{verdict}: {reason.strip()}"
+        if verdict != "real" and fixed_in:
+            raise StoreError(f"a commit repairs what is real, and the answer is {verdict}")
+        rows, reason = self.findings(name), reason.strip() or (f"fixed in {fixed_in[:12]}" if fixed_in else "")
+        found = {row["id"]: row for row in (self._named(name, rows, fid) for fid in fids)}
+        for row in found.values():
+            row.update(verdict=verdict, verdict_reason=reason, verdict_date=_now())
+            row.pop("fixed_in", None)
+            if fixed_in:
+                row["fixed_in"] = fixed_in
+                if row["status"] == "accepted":
+                    note = {"by": "own mark", "call": "mark", "verdict": "accepted", "reason": row["reason"], "when": _now()}
+                    row["notes"] = (row.get("notes") or [])[-(MAX_NOTES - 1):] + [note]
+                    row["status"], row["reason"] = "open", ""
+            if verdict != "real":
+                row["status"], row["reason"] = "accepted", f"{verdict}: {reason}"
         self._save(name, rows)
-        return row
+        return list(found.values())
 
     @_alone
     def annotate(self, name, fid, note):
         """Add a note to a finding: another reviewer's answer to it as a hint (D-118). Its status and reason stay; only
         the owner closes a finding. The newest `MAX_NOTES` notes are kept."""
+        if not isinstance(note, dict):
+            raise StoreError("a note is a record (who says it, the call, the answer), not a plain text")
         rows = self.findings(name)
         row = self._find(rows, fid)
         if row is None:
@@ -291,6 +364,20 @@ class Store:
             if row["status"] == "open" and row["check"] != "review" and row["tool"] in tools and row["id"] not in seen:
                 row["status"] = "fixed"
                 row["reason"] = f"not reported at {pin[:12]} by {row['tool']} {tools[row['tool']]} (D-114)"
+                closed.append(row["id"])
+        if closed:
+            self._save(name, rows)
+        return closed
+
+    @_alone
+    def close_repaired(self, name, answered):
+        """D-274: mark fixed the findings of `answered`, {id: (the commit of the repair, the reason)}. One that is no longer
+        open, or whose repair is another commit by now, stays as it is. Returns the ids closed."""
+        rows, closed = self.findings(name), []
+        for row in rows:
+            commit, reason = answered.get(row["id"], (None, ""))
+            if commit and row["status"] == "open" and row.get("fixed_in") == commit:
+                row["status"], row["reason"] = "fixed", reason
                 closed.append(row["id"])
         if closed:
             self._save(name, rows)

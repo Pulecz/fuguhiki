@@ -2,6 +2,7 @@
 check it writes a draft report whose telemetry commit is FLAGGED by the deterministic prefilter. No real model call;
 no network. (DESIGN 8, D-055.)"""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -44,6 +45,7 @@ class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fuguhiki-cli-")
         self.addCleanup(__import__("shutil").rmtree, self.tmp, ignore_errors=True)
+        self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(pathlib.Path(self.tmp, "state"))}))   # the lock (T-243)
         self.repo = pathlib.Path(self.tmp, "repo")
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
@@ -78,6 +80,20 @@ class EndToEnd(unittest.TestCase):
         flagged = [v for v in verdicts if v["verdict"] == "FLAGGED"]
         self.assertEqual(len(flagged), 1)
         self.assertEqual(flagged[0]["flags"][0]["category"], "TELEMETRY")
+
+    def test_an_audit_waits_for_no_other_run_and_makes_no_call_beside_it(self):
+        """T-243, D-293. The other run holds the lock by an open of its own, as another process does."""
+        lock = pathlib.Path(self.tmp, "state", "fuguhiki", "own", "claude.lock")
+        lock.parent.mkdir(parents=True)
+        err = io.StringIO()
+        with open(lock, "w") as other, contextlib.redirect_stderr(err):
+            other.write("a read of blog (process 1, since today)\n")
+            other.flush()
+            fcntl.flock(other, fcntl.LOCK_EX)
+            rc = cli.main(["audit", "--repo", str(self.repo), "--range", f"{self.base}..HEAD", "--pack", "nai",
+                           "--model", "claude-haiku-5-5", "--out", str(self.out), "--claude", self.claude])
+        self.assertEqual((rc, (self.out / "results.jsonl").exists()), (2, False))
+        self.assertIn("no call made: a read of blog (process 1, since today) is making calls now", err.getvalue())
 
     def test_out_inside_repo_refused(self):
         # T-025 F7 / D-026: never write into the audited checkout

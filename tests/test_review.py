@@ -6,19 +6,21 @@ and a CLEAN answer that lists an unread file of the copy as unexamined is INCONC
 built at test time; no model call."""
 import contextlib
 import dataclasses
+import fcntl
 import io
 import json
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import tracemalloc
 import unittest
 from unittest import mock
 
 from fuguhiki import cli, gitrange, invoke, sandbox
-from fuguhiki.own import profile, review, stamp, status, store, sweep
+from fuguhiki.own import check, profile, reader, review, settle, stamp, status, store, sweep
 
 invoke.guard = lambda claude: ""   # the stubs here are no real CLI; test_invoke tests the guard (D-246)
 
@@ -517,8 +519,9 @@ sys.stdout.write({output!r})
 """
 
 
-def answer_events(verdict, findings=(), reads=(), unexamined=(), hints=None, lines=50):
-    """`lines`: how many lines of each file in `reads` the Read tool returned; 0 for a read that failed. The files of
+def answer_events(verdict, findings=(), reads=(), unexamined=(), hints=None, lines=50, wrote=3):
+    """`lines`: how many lines of each file in `reads` the Read tool returned; 0 for a read that failed. `wrote`: the output
+    tokens, which with 10 of input are what the call used. The files of
     `make_repo` come back with their own text, any other as lines of `x`."""
     def page(path):
         text = {"server.py": SERVER, "convert.py": CONVERT}.get(path.rpartition("/")[2], "x\n" * 1000)
@@ -529,7 +532,7 @@ def answer_events(verdict, findings=(), reads=(), unexamined=(), hints=None, lin
                 {"type": "tool_result", "tool_use_id": f"t{i}", "content": page(path) or "no such file", "is_error": not lines}
                 for i, path in enumerate(reads)]}}]
     result = {"type": "result", "subtype": "success", "is_error": False, "modelUsage": {MODEL: {}},
-              "usage": {"input_tokens": 10, "output_tokens": 3},
+              "usage": {"input_tokens": 10, "output_tokens": wrote},
               "structured_output": {"verdict": verdict, "summary": "s", "findings": list(findings),
                                     "unexamined": list(unexamined), **({"hints": hints} if hints is not None else {})}}
     return json.dumps([{"type": "system", "subtype": "init"}, *uses, result])
@@ -733,6 +736,8 @@ class Notes(Base):
         self.assertEqual(found["status"], "open")
         with self.assertRaises(store.StoreError):
             self.st.annotate("demo", "0000000000000000", {})
+        with self.assertRaisesRegex(store.StoreError, "a note is a record"):
+            self.st.annotate("demo", self.floor_id, "a plain text")
 
 
 class Judge(unittest.TestCase):
@@ -972,6 +977,8 @@ class Resume(Base):
         cap = max(len(t.encode()) for _, t in review.range_diff(self.repo, self.base, self.head)[0])
         self.plan = review.plan_calls
         self.plan_with(lambda *a, **k: self.plan(*a, cap=cap, **k))   # one file a call: 4 calls
+        self.least = review.least_tokens   # a call of the stub uses 13 tokens, less than its own prompt has
+        self.enterContext(mock.patch.object(review, "least_tokens", lambda *a: 0))
 
     def plan_with(self, planner):
         self.enterContext(mock.patch.object(review, "plan_calls", planner))
@@ -1144,8 +1151,9 @@ class Resume(Base):
         code, out, err = self.ranged("--limit", "38")   # a call of the stub uses 13 new tokens
         self.assertEqual((code, self.made()), (1, 2), err)
         run_id = self.st.reviews("demo")[0]["run"]
-        self.assertIn("stopped with 2 call(s) left: 26 of 38 new tokens are used, and a call took up to 13", err)
+        self.assertIn("stopped with 2 call(s) left: 26 of 38 new tokens are used, and the next call may take 13", err)
         self.assertIn(f"--resume {run_id}", err)
+        self.assertIn("a --limit there counts the 26 too", err)
         self.assertEqual(self.st.review_coverage("demo"), {self.head: "INCONCLUSIVE"})
         self.assertEqual([r["part"] for r in self.resume(run_id, self.CLEAN)], [3, 4])
         self.assertEqual(self.st.review_coverage("demo"), {self.head: "OK"})
@@ -1182,14 +1190,134 @@ class Resume(Base):
         code, _, err = self.ranged("--limit", "52")
         self.assertEqual((code, self.made()), (0, 4), err)
 
-    def test_a_resumed_run_has_a_limit_of_its_own(self):
-        run_id, make = self.broken_off(after=1), review.resume
-        claude = self.stub(self.CLEAN)
+    # T-224, D-279: ds had a go for 3M, the run stopped at 2.06M, and `--resume` counted from zero up to 3.48M
+
+    def resumed(self, run_id, *extra, outputs=(CLEAN,)):
+        make, claude = review.resume, self.stub(*outputs)
         with mock.patch.object(review, "resume", lambda *a, **k: make(*a, **k, claude=claude, wrap=no_sandbox)):
-            code, out, err = self.main("--resume", run_id, "--limit", "30")
+            return self.main("--resume", run_id, *extra)
+
+    def test_the_limit_of_a_resumed_run_counts_what_it_used_before(self):
+        code, out, err = self.resumed(self.broken_off(after=1), "--limit", "40")
         self.assertEqual((code, self.made()), (1, 2), err)
-        self.assertIn("stopped with 1 call(s) left", err)
+        self.assertIn("stopped with 1 call(s) left: 39 of 40 new tokens are used, and the next call may take 13", err)
         self.assertIn("2 of 4 call(s) made", out)
+        self.assertIn("in all: 39 new tokens", out)
+
+    def test_a_resumed_run_with_nothing_left_makes_no_call_and_names_the_number(self):
+        run_id = self.broken_off()
+        for limit, needle in ((30, "For 30 more say --limit 56 "), (9, "For 13 more say --limit 39 ")):
+            code, out, err = self.resumed(run_id, "--limit", str(limit))
+            self.assertEqual((code, self.made(), len(self.st.reviews("demo"))), (2, 0, 2), err)
+            self.assertIn(f"--limit {limit} counts the whole run, run {run_id} has used 26 new tokens, and its next call may take 13", err)
+            self.assertIn(needle, err)
+        self.assertEqual((self.resumed(run_id, "--limit", "39")[0], self.made()), (1, 1))
+        self.assertEqual((self.resumed(run_id, "--limit", "52")[0], self.made()), (0, 1))
+
+    def test_a_run_that_goes_on_says_what_it_used_and_which_calls_are_made_again(self):
+        run_id = self.broken_off()
+        self.assertIn("  never made: call 3, 4\n  made a second time: none\n", self.resumed(run_id, "--plan")[1])
+        code, _, err = self.ranged("--limit", "39", outputs=(self.CLEAN, answer_events("INCONCLUSIVE")))
+        self.assertEqual((code, self.made()), (1, 3), err)
+        run_id = self.st.reviews("demo")[-1]["run"]
+        for extra in (("--plan",), ()):
+            _, out, _ = self.resumed(run_id, *extra)
+            self.assertIn("  used so far: 39 new tokens in 3 call(s), the largest 13\n  never made: call 4\n"
+                          "  made a second time: call 2, which ended INCONCLUSIVE (", out)
+            self.assertIn("; call 3, which ended INCONCLUSIVE (", out)
+        self.assertLess(out.index("used so far"), out.index("  call 2/4: "))
+
+    def test_the_next_call_is_judged_by_the_largest_of_its_own_kind(self):
+        self.five_calls()
+        big = answer_events("CLEAN", wrote=90)
+        code, _, err = self.ranged("--limit", "215", outputs=(big, self.CLEAN))   # 100 and four times 13
+        self.assertEqual((code, self.parts()), (0, [5, 1, 2, 3, 4]), err)
+        code, _, err = self.ranged("--limit", "150", outputs=(big, self.CLEAN))
+        self.assertEqual((code, self.made()), (1, 1), err)   # no part was made yet: the first counts as much as the big one
+        self.assertIn("100 of 150 new tokens are used, and the next call may take 100", err)
+
+    def test_the_kinds_are_known_when_a_run_goes_on(self):
+        self.five_calls()
+        self.ranged("--limit", "213", outputs=(answer_events("CLEAN", wrote=90), self.CLEAN, "not json", "not json"))
+        run_id = self.st.reviews("demo")[0]["run"]
+        self.assertEqual(self.parts(), [5, 1, 2, 3])   # two errors in a row ended it, and are not counted when it goes on
+        code, _, err = self.resumed(run_id, "--limit", "152")
+        self.assertEqual((code, self.made()), (0, 3), err)
+
+    def test_a_first_call_that_is_larger_than_the_limit_is_not_made(self):
+        with mock.patch.object(review, "least_tokens", self.least):
+            code, _, err = self.ranged("--limit", "500")
+            self.assertEqual((code, self.made(), self.st.reviews("demo")), (2, 0, []), err)
+            self.assertRegex(err, r"no call made: the first one takes at least [\d,]+ new tokens, and --limit is 500$")
+            self.assertEqual(self.ranged("--limit", "1000000")[0], 0)
+
+    # T-243: bag's second call was begun with less left than such calls take, and beside another project's
+
+    def logged(self, new, calls=8, project="other"):
+        """`calls` range calls of another project in the log, each of `new` new tokens."""
+        for part in range(1, calls + 1):
+            self.st.log_review(project, {
+                "run": "20260101T000000Z-aaaaaa", "base": "a" * 40, "head": "b" * 40, "whole": False, "commits": [], "model": MODEL,
+                "pack": "own", "part": part, "parts": calls, "status": "OK", "verdict": "CLEAN", "over": [], "diff_bytes": 9,
+                "seconds": 1, "tokens": {"input": new, "cache_read": 0, "cache_write": 0, "output": 0}})
+
+    def test_a_limit_under_what_such_a_call_usually_takes_is_refused(self):
+        self.logged(40)
+        code, _, err = self.ranged("--limit", "39")
+        self.assertEqual((code, self.made(), self.st.reviews("demo")), (2, 0, []), err)
+        self.assertIn("no call made: the first one takes about 40 new tokens, as others like it did, and --limit is 39", err)
+        code, _, err = self.ranged("--limit", "52")   # this run's own calls take 13 each: from then on those count
+        self.assertEqual((code, self.made()), (0, 4), err)
+
+    def test_what_others_took_does_not_count_against_a_run_with_calls_of_its_own_nor_without_a_limit(self):
+        run_id = self.broken_off(after=1)
+        self.logged(40)
+        code, _, err = self.resumed(run_id, "--limit", "52")   # 13 are used, and each of the 3 that are left takes 13
+        self.assertEqual((code, self.made()), (0, 3), err)
+        self.assertEqual((self.ranged()[0], self.made()), (0, 4))
+
+    def test_the_prompt_counts_where_it_is_more_than_others_took(self):
+        self.logged(40)
+        with mock.patch.object(review, "least_tokens", lambda *a: 60):
+            code, _, err = self.ranged("--limit", "59")
+        self.assertEqual((code, self.made()), (2, 0))
+        self.assertIn("no call made: the first one takes at least 60 new tokens, and --limit is 59", err)
+
+    def test_a_second_run_makes_no_call_while_another_one_does(self):
+        """D-293: whatever the project and the command; the other run is another process, which holds the lock by its own open."""
+        first = subprocess.Popen(
+            [sys.executable, "-c", "import sys; from fuguhiki.own import store\n"
+             "with store.calls_alone(sys.argv[1], 'a read of blog'):\n    print('held', flush=True); sys.stdin.read()", str(self.st.root)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=pathlib.Path(__file__).parent.parent)
+        self.addCleanup(first.communicate)
+        self.assertEqual(first.stdout.readline(), "held\n")
+        code, _, err = self.ranged()
+        self.assertEqual((code, self.made(), self.st.reviews("demo")), (2, 0, []))
+        self.assertRegex(err, rf"no call made: a read of blog \(process {first.pid}, since [-\d]+ [\d:]+\) is making calls now")
+        for make in (lambda: self.resume("x", self.CLEAN), lambda: review.follow_up(self.st, self.prof, "x", MODEL),
+                     lambda: review.run_entry_points(self.st, self.prof, "HEAD", MODEL), lambda: check.run(self.st, self.prof, MODEL),
+                     lambda: reader.run(self.st, self.prof, self.base, self.head, MODEL)):
+            self.assertRaises(store.BusyError, make)
+        self.assertEqual(self.ranged("--plan")[0], 0)   # a plan makes no call and waits for nobody
+        first.kill()   # however a run ends, the next one starts
+        first.wait()
+        self.assertEqual((self.ranged()[0], self.made()), (0, 4))
+
+    def test_a_run_that_failed_gives_the_lock_back(self):
+        self.assertRaises(review.ReviewError, self.resume, "no such run", self.CLEAN)
+        self.assertEqual((self.ranged()[0], self.made()), (0, 4))
+        with store.calls_alone(self.st.root, "a read of a project with a longer name than the next holder has"):
+            pass
+        with store.calls_alone(self.st.root, "a sweep"):   # it holds the lock while each of its reviews asks for it
+            self.assertRegex((self.st.root / "claude.lock").read_text(), r"\Aa sweep \(process \d+, since [-\d]+ [\d:]+\)\n\Z")
+            self.assertEqual((self.ranged()[0], self.made()), (0, 4))
+            with open(self.st.root / "claude.lock") as handle:
+                self.assertRaises(BlockingIOError, fcntl.flock, handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_what_a_call_takes_at_least_is_its_prompt_and_what_it_is_told_to_read(self):
+        call = {"prompt": "x" * 600, "to_read": 0}
+        self.assertEqual(self.least(call, "y" * 400), review.TOKENS_PER_KB)
+        self.assertEqual(self.least(dict(call, to_read=9000), "y" * 400), 10 * review.TOKENS_PER_KB)
 
     def test_two_failed_calls_in_a_row_end_a_run_with_a_limit(self):
         code, _, err = self.ranged("--limit", "1000", outputs=("not json",))
@@ -1305,7 +1433,8 @@ class Part(Records):
         (self.repo / "app" / "third.py").write_text("third = 1\n")
         self.head = commit(self.repo, "a file more")
         self.two_calls()
-        code, out, err = self.main("--files", "app/convert.py", "app/server.py", "--pin", self.head, "--limit", "13")
+        with mock.patch.object(review, "least_tokens", lambda *a: 0):   # the stub uses less than its prompt has
+            code, out, err = self.main("--files", "app/convert.py", "app/server.py", "--pin", self.head, "--limit", "13")
         self.assertEqual(code, 1, err)
         self.assertIn(f"demo 2 named path(s) at {self.head}: covers no commit", out)
         self.assertIn("stopped with 1 call(s) left", err)
@@ -1452,6 +1581,330 @@ class Part(Records):
         self.assertEqual(code, 1)
         self.assertIn("1 call(s) not OK: `--resume ", err)
         self.assertNotIn("the gate counts", err)
+
+
+class Unread(Base):
+    """T-228, D-287: `--unread` shows each file as it changed since it was last read, and a new one whole."""
+
+    CLEAN = answer_events("CLEAN")
+    stub, main = Records.stub, Part.main
+
+    def setUp(self):
+        super().setUp()
+        self.repo, self.base, self.head = make_repo(self.tmp)
+        self.st, self.log = store.Store(self.tmp / "store"), self.tmp / "prompts.log"
+        (self.st.root / "profiles" / "demo.toml").write_text(
+            f'name = "demo"\nrepo = "{self.repo}"\nexposure = "network"\nentry_points = ["app/server.py"]\n')
+        self.prof = self.st.profiles()[0]
+        self.enterContext(mock.patch.object(stamp, "RELEASE_MODEL", MODEL))
+        self.first = self.head
+        self.assertEqual(self.main("--files", "app", "README.md", "--pin", self.first)[0], 0)
+        self.second = self.write("second", convert=CONVERT + "\nsecond = 2\n", server=SERVER + "\nhost = 1\n")
+        self.assertEqual(self.main("--files", "app/convert.py", "--pin", self.second)[0], 0)
+        self.head = self.write("third", convert=CONVERT + "\nsecond = 2\nthird = 3\n", server=SERVER + "\nhost = 1\nport = 1\n",
+                               new="new = 1\n")
+        self.log.write_text("")
+
+    def write(self, message, **files):
+        for name, text in files.items():
+            (self.repo / "app" / f"{name}.py").write_text(text)
+        return commit(self.repo, message)
+
+    def one_file_a_call(self):
+        plan, bases = review.plan_calls, stamp.unread(self.st, self.prof, "HEAD")
+        since = {path: sha for path, sha in bases.items() if sha}
+        cap = max(len(text.encode()) for _, text in review.range_diff(self.repo, gitrange.empty_tree(self.repo), self.head, list(bases),
+                                                                      since)[0])
+        self.enterContext(mock.patch.object(review, "plan_calls", lambda *a, **k: plan(*a, cap=cap, **k)))
+        self.enterContext(mock.patch.object(review, "least_tokens", lambda *a: 0))   # the stub uses less than its prompt has
+
+    def test_each_file_is_shown_since_its_own_last_read(self):
+        code, out, err = self.main("--unread", "--plan")
+        self.assertEqual((code, self.log.read_text()), (0, ""), err)
+        self.assertIn("demo 3 file(s) not read as they are at HEAD: 1 call(s)", out)
+        self.assertIn(f"1 as changed since {self.second[:12]}", out)
+        self.assertIn(f"1 as changed since {self.first[:12]}", out)
+        self.assertIn("1 never read, shown whole", out)
+        code, out, err = self.main("--unread")
+        self.assertEqual(code, 0, err)
+        self.assertIn("demo 3 file(s) not read as they are at HEAD: covers no commit", out)
+        sent = self.log.read_text()
+        for line in ("+third = 3", "+host = 1", "+port = 1", "+new = 1", " second = 2", review.UNREAD_LINE):
+            self.assertIn(line, sent)
+        for line in ("+second = 2", "+def handle(request):", "This review covers a part of the project"):
+            self.assertNotIn(line, sent)
+        row = self.st.reviews("demo")[-1]
+        self.assertEqual((row["paths"], row["bases"], row["shown"], row["commits"]),
+                         (["app/convert.py", "app/new.py", "app/server.py"],
+                          {self.second: ["app/convert.py"], self.first: ["app/server.py"]},
+                          ["app/convert.py", "app/new.py", "app/server.py"], []))
+        self.assertEqual(review.call_kind(row), "range")
+        code, _, err = self.main("--unread")
+        self.assertEqual(code, 2)
+        self.assertIn("every file that a review shows was read as it is", err)
+
+    def test_the_gate_takes_it(self):
+        self.assertEqual(self.main("--unread")[0], 0)
+        self.assertFalse([line for line in stamp.gate(self.st, self.prof, "HEAD")[1] if "commit" in line or "file" in line])
+
+    def test_a_run_that_met_its_limit_counts_for_its_calls_and_goes_on_as_it_was_planned(self):
+        self.one_file_a_call()
+        code, out, err = self.main("--unread", "--limit", "26")   # two calls of the stub: the one over the entry points, and a part
+        self.assertEqual(code, 1, err)
+        rows = [row for row in self.st.reviews("demo") if row.get("bases") is not None]
+        self.assertEqual([(row["part"], row["parts"], row["shown"], row.get("entry_points")) for row in rows],
+                         [(4, 4, [], True), (1, 4, ["app/convert.py"], None)])
+        self.assertEqual(list(stamp.unread(self.st, self.prof, "HEAD")), ["app/new.py", "app/server.py"])
+        self.log.write_text("")
+        self.write("fourth", new="new = 4\n")                      # the run goes on at its own commit, since its own commits
+        code, out, err = self.main("--resume", rows[0]["run"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("2 of 4 call(s) made", out)
+        self.assertEqual(review.span_of(rows[0]), f"3 file(s) not read as they are at {self.head[:12]}")
+        sent = self.log.read_text()
+        self.assertIn("+port = 1", sent)
+        self.assertNotIn("+def handle(request):", sent)
+        self.assertNotIn("+new = 4", sent)
+        self.assertEqual(self.st.reviews("demo")[-1]["bases"], rows[0]["bases"])
+        self.assertEqual(stamp.unread(self.st, self.prof, "HEAD"), {"app/new.py": self.head})
+
+    def test_a_follow_up_keeps_what_the_run_was(self):
+        self.assertEqual(self.main("--unread", output=answer_events("CLEAN", unexamined=["app/server.py"]))[0], 1)
+        first = self.st.reviews("demo")[-1]
+        self.assertEqual(first["status"], "INCONCLUSIVE")
+        self.log.write_text("")
+        with mock.patch.dict(globals(), SERVER=SERVER + "\nhost = 1\nport = 1\n"):   # what the stub's Read tool returns
+            read = answer_events("CLEAN", reads=["app/server.py"])
+        rows = review.follow_up(self.st, self.prof, first["run"], MODEL, timeout=30, wrap=no_sandbox, claude=self.stub(read))
+        self.assertEqual([(row["status"], row["bases"]) for row in rows], [("OK", first["bases"])])
+        self.assertIn("+port = 1", self.log.read_text())
+        self.assertNotIn("+def handle(request):", self.log.read_text())
+        with self.assertRaisesRegex(review.ReviewError, "every file that a review shows"):
+            stamp.unread(self.st, self.prof, "HEAD")
+
+    def test_it_takes_no_pack_and_no_packages(self):
+        for extra in (("--pack", "lost-data"), ("--packages",)):
+            code, _, err = self.main("--unread", *extra)
+            self.assertEqual((code, self.log.read_text()), (2, ""), extra)
+            self.assertIn(extra[0], err)
+
+
+class Settle(Base):
+    """T-217, D-274: a review closes the repaired findings that it did not report again."""
+
+    CLEAN = answer_events("CLEAN")
+    FOUND, LOST = dict(SHELL_FINDING, severity="MEDIUM"), dict(Part.LOST, severity="MEDIUM")
+    stub, review, main = Records.stub, Records.review, Part.main
+
+    def setUp(self):
+        super().setUp()
+        self.repo, self.base, self.head = make_repo(self.tmp)
+        self.st, self.log = store.Store(self.tmp / "store"), self.tmp / "prompts.log"
+        (self.st.root / "profiles" / "demo.toml").write_text(f'name = "demo"\nrepo = "{self.repo}"\nexposure = "network"\n')
+        self.prof = self.st.profiles()[0]
+        patched = mock.patch.object(stamp, "RELEASE_MODEL", MODEL)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def found(self, finding=FOUND, **how):
+        """A finding of a read, and its repair in the next commit, written down by the project."""
+        if how:
+            self.part("app/convert.py", output=answer_events("FLAGGED", [finding]), **how)
+        else:
+            self.review(answer_events("FLAGGED", [finding]))
+        self.fid = self.st.findings("demo")[0]["id"]
+        self.old = self.head
+        (self.repo / "app" / "convert.py").write_text(CONVERT.replace("shell=True", "shell=False"))
+        self.head = commit(self.repo, "no shell")
+        self.st.set_verdict("demo", self.fid, "real", fixed_in=self.head)
+
+    def part(self, *files, pack=None, output=CLEAN, base=None, wrap=no_sandbox, model=MODEL):
+        return review.run(self.st, self.prof, base, self.head, model, timeout=30, claude=self.stub(output), wrap=wrap, files=files,
+                          pack=pack)
+
+    def settled(self, **how):
+        """(closed, by hand, reported again, left) as counts, and the finding's status afterwards."""
+        done = settle.settle(self.st, self.prof, **how)
+        return (len(done.closed), len(done.by_hand), len(done.again), len(done.left)), self.st.findings("demo")[0]["status"]
+
+    def test_a_review_of_the_repair_closes_it_and_says_so(self):
+        self.found()
+        self.assertEqual(self.settled(), ((0, 0, 0, 1), "open"))   # the read that found it is no answer
+        code, out, _ = self.main("--range", f"{self.old}..{self.head}")
+        self.assertEqual(code, 0)
+        run, row = self.st.reviews("demo")[-1]["run"], self.st.findings("demo")[0]
+        self.assertIn("demo: 1 open finding(s) with a known repair; 1 are closed", out)
+        self.assertIn(f"  1 by run {run}\n", out)
+        self.assertEqual((row["status"], row["reason"]),
+                         ("fixed", f"repaired in {self.head[:12]}, not reported again by run {run} (D-274)"))
+        self.assertNotIn("known repair", self.main("--range", f"{self.old}..{self.head}")[1])
+
+    def test_a_part_and_a_whole_tree_close_it_too(self):
+        self.found()
+        for files in (("app",), ()):
+            with self.subTest(files=files):
+                run = self.part(*files)[0]["run"]
+                self.assertEqual(self.settled(), ((1, 0, 0, 0), "fixed"))
+                self.assertIn(f"by run {run} ", self.st.findings("demo")[0]["reason"])
+                self.st.set_status("demo", self.fid, "open")
+
+    def test_reported_after_the_repair_it_stays_open_whatever_a_later_run_says(self):
+        self.found()
+        code, out, _ = self.main("--files", "app", output=answer_events("FLAGGED", [self.FOUND], unexamined=["app/server.py"]))
+        self.assertEqual((code, self.st.reviews("demo")[-1]["status"]), (1, "INCONCLUSIVE"))   # a run that failed counts here
+        self.assertIn(f"1 reported after the repair, still open: {self.fid[:8]} (run ", out)
+        self.part("app")
+        self.assertEqual(self.settled(), ((0, 0, 1, 0), "open"))
+        (self.repo / "app" / "convert.py").write_text(CONVERT.replace(", shell=True", ""))
+        self.head = commit(self.repo, "no shell, the second repair")
+        self.st.set_verdict("demo", self.fid, "real", fixed_in=self.head)
+        self.assertEqual(self.settled(), ((0, 0, 0, 1), "open"))
+        self.part("app")
+        self.assertEqual(self.settled(), ((1, 0, 0, 0), "fixed"))
+
+    def test_the_repair_of_an_accepted_one_is_closed_or_reported_too(self):
+        for output, counts, status_after in ((self.CLEAN, (1, 0, 0, 0), "fixed"),
+                                             (answer_events("FLAGGED", [self.FOUND]), (0, 0, 1, 0), "open")):
+            with self.subTest(status_after):
+                self.setUp()
+                self.found()
+                self.st.set_verdict("demo", self.fid, "accepted-risk", "waits for the next version")
+                self.assertEqual(self.settled(), ((0, 0, 0, 0), "accepted"))
+                self.st.set_verdict("demo", self.fid, "real", fixed_in=self.head)
+                self.part("app", output=output)
+                self.assertEqual(self.settled(), (counts, status_after))
+
+    def test_a_high_one_is_only_named(self):
+        self.found(SHELL_FINDING)
+        code, out, _ = self.main("--files", "app")
+        self.assertEqual((code, self.st.findings("demo")[0]["status"]), (0, "open"))
+        self.assertIn(f"1 not reported again and still open, for a HIGH one's repair is read by hand too: {self.fid[:8]} (run ", out)
+
+    def test_a_run_that_did_not_show_the_repair_closes_nothing(self):
+        self.found()
+        self.part("app/server.py")
+        repaired = self.head
+        (self.repo / "app" / "convert.py").write_text(CONVERT.replace("shell=True", "shell=False") + "\nmore = 1\n")
+        self.head = commit(self.repo, "a later change of the same file")
+        self.part(base=repaired)   # its range begins at the repair: the reviewer sees the later change alone
+        self.assertEqual(self.settled(), ((0, 0, 0, 1), "open"))
+
+    def test_a_run_that_failed_or_ran_on_another_model_closes_nothing(self):
+        self.found()
+        self.part("app", output="not json")
+        self.part("app", output=self.CLEAN.replace(MODEL, "claude-haiku-5-5"), model="claude-haiku-5-5")
+        self.assertEqual([row["status"] for row in self.st.reviews("demo")], ["OK", "ERROR", "OK"])
+        self.assertEqual(self.settled(), ((0, 0, 0, 1), "open"))
+
+    def test_only_the_question_that_found_it_answers_it(self):
+        self.found(self.LOST, pack="lost-data")
+        self.part("app")
+        self.assertEqual(self.settled(), ((0, 0, 0, 1), "open"))
+        self.part("app", pack="lost-data")
+        self.assertEqual(self.settled(), ((1, 0, 0, 0), "fixed"))
+
+    def test_the_call_over_the_entry_points_asks_the_ordinary_question(self):
+        self.found()
+        log = self.st.root / "reviews" / "demo" / "log.jsonl"
+        log.rename(log.with_name(review.ENTRY_LOG))
+        self.part("app")
+        self.assertEqual(self.settled(), ((1, 0, 0, 0), "fixed"))
+
+    def test_a_file_that_the_call_over_the_entry_points_read_whole_is_answered(self):
+        """D-289: the range begins after the repair, and only the lines that came back say what that call has read."""
+        self.found()
+        repaired, path = self.head, "/work/tree/app/convert.py"
+        (self.repo / "app" / "server.py").write_text(SERVER + "\n\nmore = 1\n")
+        self.head = commit(self.repo, "another file")
+        row = self.part(base=repaired)[0]
+        self.assertEqual(self.settled(), ((0, 0, 0, 1), "open"))
+        log, raw = self.st.root / "reviews" / "demo" / "log.jsonl", self.st.review_dir("demo") / "entry.events.json"
+        before = log.read_text()
+
+        def read(text, name=path):
+            page = "\n".join(f"{n}\t{line}" for n, line in enumerate(text.splitlines(), 1))
+            return json.dumps([
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": name}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": page}]}}])
+        now = CONVERT.replace("shell=True", "shell=False")
+        more = dict(row, part=2, parts=2, entry_points=True, raw=raw.name)
+        first = dict(row, parts=2)
+        for what, events, changed, closed in (
+                ("whole", read(now), {}, 1),
+                ("its last line is missing", read(now.rpartition("    return")[0]), {}, 0),
+                ("as it was before the repair", read(CONVERT), {}, 0),
+                ("another file", read(now, "/work/tree/app/server.py"), {}, 0),
+                ("the call failed", read(now), {"status": "ERROR"}, 0),
+                ("a call over a part", read(now), {"entry_points": False}, 0),
+                ("no events are left", "", {}, 0)):
+            with self.subTest(what):
+                raw.write_text(events)
+                log.write_text(before.splitlines(keepends=True)[0])
+                self.st.log_review("demo", first)
+                self.st.log_review("demo", dict(more, **changed))
+                self.assertEqual(self.settled(write=False), ((closed, 0, 0, 1 - closed), "open"))
+        raw.write_text(read(now))   # a call that failed had read it, and the one that took its place did not
+        log.write_text(before.splitlines(keepends=True)[0])
+        for one in (first, dict(more, status="ERROR"), dict(more, raw="another.events.json", again="t")):
+            self.st.log_review("demo", one)
+        self.assertEqual(self.settled(write=False), ((0, 0, 0, 1), "open"))
+        raw.write_text(read(CONVERT))
+        log.write_text(before.splitlines(keepends=True)[0])
+        self.st.log_review("demo", dict(first, head=self.old))   # at a commit without the repair
+        self.st.log_review("demo", dict(more, head=self.old))
+        self.assertEqual(self.settled(write=False), ((0, 0, 0, 1), "open"))
+
+    def test_a_finished_call_of_a_run_that_failed_answers_for_its_files(self):
+        """D-287: and `--unread` answers a repair that is in the change it showed, none from before that."""
+        self.found()
+        row = self.part("app")[0]
+        log = self.st.root / "reviews" / "demo" / "log.jsonl"
+        before = log.read_text().splitlines(keepends=True)[0]
+        for shown, bases, closed in ((["app/server.py"], None, 0), (["app/convert.py"], None, 1),
+                                     (["app/convert.py"], {self.head: ["app/convert.py"]}, 0),
+                                     (["app/convert.py"], {self.old: ["app/convert.py"]}, 1)):
+            with self.subTest(shown=shown, bases=bases):
+                log.write_text(before)
+                more = {} if bases is None else {"bases": bases}
+                self.st.log_review("demo", dict(row, shown=shown, parts=2, **more))
+                self.assertEqual(self.settled(write=False), ((closed, 0, 0, 1 - closed), "open"))
+
+    def test_without_a_known_commit_nothing_is_closed(self):
+        self.found()
+        self.part("app")
+        self.st.set_verdict("demo", self.fid, "real", "repaired, says a letter")
+        self.assertEqual(self.settled(), ((0, 0, 0, 0), "open"))
+        self.st.set_verdict("demo", self.fid, "real", fixed_in="f" * 40)
+        self.assertEqual(self.settled(), ((0, 0, 0, 1), "open"))
+
+    def test_a_history_that_is_gone_answers_nothing_and_stops_nothing(self):
+        self.found()
+        row = dict(self.part("app")[0], paths=None, whole=False, base="e" * 40)
+        log = self.st.root / "reviews" / "demo" / "log.jsonl"
+        log.write_text(log.read_text().splitlines(keepends=True)[0])
+        self.st.log_review("demo", row)
+        self.st.log_review("demo", dict(row, run="another", head="d" * 40))
+        self.assertEqual(self.settled(), ((0, 0, 0, 1), "open"))
+
+    def test_the_command_can_say_it_first(self):
+        self.found()
+        self.part("app")
+        said = []
+        for extra in (["--dry-run"], [], []):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["own", "settle", "--profile", "demo", "--store", str(self.st.root), *extra]), 0)
+            said.append((out.getvalue().splitlines()[0], self.st.findings("demo")[0]["status"]))
+        self.assertEqual([status for _, status in said], ["open", "fixed", "fixed"])
+        self.assertTrue(said[0][0].endswith("1 would be closed, a later review did not report them again (D-274): MEDIUM 1"), said[0])
+        self.assertTrue(said[2][0].startswith("demo: 0 open finding(s) with a known repair"), said[2])
+
+    def test_an_answer_that_changed_meanwhile_is_left_alone(self):
+        self.found()
+        self.assertEqual(self.st.close_repaired("demo", {self.fid: ("a" * 40, "r")}), [])
+        self.st.set_status("demo", self.fid, "accepted", "a written reason")
+        self.assertEqual(self.st.close_repaired("demo", {self.fid: (self.head, "r")}), [])
+        self.assertEqual(self.st.findings("demo")[0]["reason"], "a written reason")
 
 
 class EntryPoints(Records):
@@ -1638,6 +2091,65 @@ class Measured(Base):
         self.assertEqual((m.calls, m.kind, m.wanted), (1, None, "entry-points"))
         self.assertIn("no logged entry-points call of claude-fable-5-1; measured on 1 logged call(s) of every kind: "
                       "new context ~30,000", review.size_line(m, 1, fable))
+
+    def test_a_plan_is_priced_by_the_kind_of_its_calls_and_by_its_own_project(self):
+        """T-227, D-285: a sum of calls comes to the sum of averages; the project's own calls count when there are enough of
+        them; a call over the entry points and one with large files have a price each; a follow-up and another pack do not
+        count."""
+        st, model = store.Store(self.tmp / "price-store"), "claude-opus-5-6"
+
+        def log(name, new, n=1, log="log.jsonl", **extra):
+            for _ in range(n):
+                st.log_review(name, dict({"run": "r", "model": model, "seconds": 60, "commits": [], "status": "OK", "over": [],
+                                          "diff_bytes": 50_000, "tokens": {"input": new, "output": 0}}, **extra), log=log)
+
+        part, large = {"over": [], "diff_bytes": 60_000}, {"over": ["big.rs"], "diff_bytes": 0}
+        calls = [part, part, large, review.ENTRY_LINE]
+        self.assertIsNone(review.price(st, "ds", model, calls, "range"))
+        log("other", 100_000, 7)
+        log("other", 500_000)            # one of eight uses five times the rest: the average knows it, the median does not
+        log("ds", 400_000, 7)            # one short of enough
+        first = review.price(st, "ds", model, [part], "range")
+        self.assertEqual(first.kinds, [(1, "range part", 266_667, 15, "calls of all projects")])
+        log("ds", 400_000)
+        log("ds", 9_000_000, follow_up="abc")
+        log("ds", 9_000_000, 8, pack="lost-data", paths=["src"])
+        log("ds", 9_000_000, 8, whole=True)
+        log("other", 700_000, 8, over=["a.rs"], diff_bytes=0)
+        log("ds", 1_000_000, 2, diff_bytes=0)
+        log("ds", 1_300_000, log=review.ENTRY_LOG)
+        got = review.price(st, "ds", model, calls, "range")
+        self.assertEqual(got.kinds, [(2, "range part", 400_000, 8, "calls of ds"),
+                                     (1, review.LARGE_CALL, 700_000, 8, "calls of all projects"),
+                                     (1, review.ENTRY_CALL, 1_100_000, 3, "calls of ds")])
+        self.assertEqual(got.new, 2_600_000)
+        self.assertEqual(review.price(st, "ds", model, [part], "whole-tree", "lost-data").new, 9_000_000)
+        line = review.size_line(review.measured(st, model, kind="range"), 4, model, got)
+        self.assertTrue(line.startswith("new context ~2,600,000: 2 range parts at ~400,000 (from 8 calls of ds), 1 call with files "
+                                        "too large to show at ~700,000 (from 8 calls of all projects), 1 call over the entry "
+                                        "points at ~1,100,000 (from 3 calls of ds); a limit with room is 3,900,000; measured on"),
+                        line)
+        self.assertIn("3 calls over the entry points at", review.price(st, "ds", model, [review.ENTRY_LINE] * 3, "range").line())
+
+    def test_the_limit_that_a_plan_proposes_leaves_room_for_the_last_call(self):
+        """D-285, D-279: a limit keeps as much for the next call as the largest took, so 1.5 times the price of two calls ends
+        the run after the first one."""
+        st, model = store.Store(self.tmp / "room-store"), "claude-opus-5-6"
+        rows = [{"run": "r", "part": n, "model": model, "seconds": 60, "commits": [], "status": "OK", "over": [], "diff_bytes": 50_000,
+                 "whole": True, "tokens": {"input": new, "output": 0}} for n, new in enumerate([100_000] * 7 + [500_000], 1)]
+        for row in rows:
+            st.log_review("ds", row)
+        part = {"over": [], "diff_bytes": 60_000}
+        for calls, new, room in ((2, 300_000, 800_000), (1, 150_000, 500_000), (20, 3_000_000, 4_500_000)):
+            priced = review.price(st, "ds", model, [part] * calls, "whole-tree")
+            self.assertEqual((priced.new, priced.room()), (new, room), calls)
+            going = review.Progress(limit=sum(row["tokens"]["input"] for row in rows) + room)
+            going.goes_on(rows, [], {row["part"]: "part" for row in rows})
+            for _ in range(calls):
+                self.assertFalse(going.enough("part"), (calls, going.stopped))
+                going.count({"status": "OK", "tokens": {"input": 150_000, "output": 0}}, "part")
+        st.log_review("ds", dict(rows[0], tokens={"input": 9_000_000, "output": 0}, diff_bytes=0))
+        self.assertEqual(review.price(st, "ds", model, [part, review.ENTRY_LINE], "whole-tree").largest, 500_000)
 
 
 class Prototype(Base):

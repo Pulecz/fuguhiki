@@ -14,7 +14,7 @@ import secrets
 import time
 
 from fuguhiki import __version__, cleanup, invoke, packs
-from fuguhiki.own import review
+from fuguhiki.own import review, store
 from fuguhiki.terminal import shown
 
 REAL, WRONG, UNSURE = "REAL", "WRONG", "UNSURE"
@@ -152,6 +152,7 @@ def _holds(tree, file, line):
     return line in (tree / file).read_text(errors="replace")
 
 
+@store.one_run
 def run(st, prof, model, ids=(), pin=None, timeout=900, claude="claude", wrap=review._sandboxed, progress=None):
     """Make the calls of `plan`: a note on each finding, a log row per call. Returns (rows, moved)."""
     if not invoke.is_full_model_id(model):
@@ -181,8 +182,9 @@ def run(st, prof, model, ids=(), pin=None, timeout=900, claude="claude", wrap=re
                        "reads_outside": review.outside(outcome.tool_calls), "unread_in_copy": len(unread), "raw": raw.name}
                 st.log_review(prof.name, row, log=LOG)
                 rows.append(row)
+                progress.count(row)
                 progress.made(row)
-                if len(rows) < len(parts) and progress.enough(row):
+                if len(rows) < len(parts) and progress.enough():
                     return rows, moved
         finally:
             cleanup.remove_tree(scratch)

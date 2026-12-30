@@ -36,7 +36,7 @@ import urllib.request
 import zipfile
 
 from fuguhiki import __version__, cleanup, invoke
-from fuguhiki.own import fast, review
+from fuguhiki.own import fast, review, store
 from fuguhiki.terminal import shown
 
 REGISTRIES = (fast.NPM, fast.PYPI)   # what S19 measured; a crate or a Go module is named as not read (D-195)
@@ -981,6 +981,7 @@ def plan(st, prof, base, head):
         sum(1 for row in known if row.get("flagged") and row.get("finding_id") in still)), notes
 
 
+@store.one_run
 def run(st, prof, base, head, model, timeout=TIMEOUT, claude="claude", wrap=review._sandboxed):
     """Read every package `base..head` adds that no earlier run read: a flag into the store as one HIGH finding
     (D-195), a row per package into the project's reader log. Returns (rows, Before, notes). The unpacked

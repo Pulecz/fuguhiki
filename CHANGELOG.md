@@ -4,7 +4,24 @@ Versions per DESIGN's scope ladder (D-105, amended by D-113: 0.2 the floor, 0.3 
 stamp, 0.5 the sweep by hand + fuzzing (D-115), 1.0.0 every Trust status row passes). `__version__` is also part
 of the review cache key (principle 7), so a bump re-reviews anything resumed from an older run.
 
-## Unreleased
+## 0.5.16 - 2026-12-30
+- Two runs never make model calls at the same time, whatever project they are for: the second one says that another is at
+  work and makes no call. The first call of a run with a limit has to fit by the average of earlier calls, where its prompt
+  alone counted before (T-243, D-293).
+- `own mark --as real --fixed-in COMMIT` opens an accepted finding again, so that the next read answers for the repair
+  (T-241, D-292).
+- `own review --unread` reads the files that no review holds as they are now, each as it changed since it was last read. The
+  gate names it where it named a range before (T-228, D-287).
+- A review over named files that met its limit counts for the calls it finished, for the gate and for `own settle` (T-237,
+  D-287).
+- `own settle`, and `own review` at its end: a repaired finding is closed when a later review was shown its file and did not
+  report it again. A HIGH one is only named (T-217, D-275).
+- `own mark` takes several ids, and `--fixed-in COMMIT` records a repair (D-274).
+- `own review --resume RUN --limit N`: N counts the whole run, with what it has used before. When nothing fits any more, no
+  call is made and the message names the number for N more. A run that goes on says first what it has used and which calls it
+  makes a second time. A small call is no longer judged by the size of the one over the entry points (T-224, D-279).
+- `own review --plan` says a price that holds more often: the average of each kind of call, from the project's own calls when
+  there are enough, and a limit with room for the last call too (T-227, D-285).
 
 ## 0.5.15 - 2026-12-25
 - `own review` reads a tree with many large files: more than 250 KB of files too large to show get calls of their own,

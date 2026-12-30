@@ -218,6 +218,52 @@ class Answers(Base):
         with self.assertRaisesRegex(store.StoreError, "no finding"):
             st.set_verdict("demo", "0" * 16, "real")
 
+    def test_one_answer_for_several_or_for_none(self):
+        st, first, second = self.two_findings()
+        with self.assertRaisesRegex(store.StoreError, "no finding 00000000 for demo"):
+            st.set_verdicts("demo", [first, "0" * 8], "real", "fixed", "a" * 40)
+        self.assertFalse(any("verdict" in row for row in st.findings("demo")))
+        rows = st.set_verdicts("demo", [first[:8], second, first], "real", fixed_in="a" * 40)
+        self.assertEqual([row["id"] for row in rows], [first, second])
+        for row in st.findings("demo"):
+            self.assertEqual((row["status"], row["verdict_reason"], row["fixed_in"]), ("open", "fixed in " + "a" * 12, "a" * 40))
+
+    def test_the_first_digits_name_one_finding_or_none(self):
+        st, first, _ = self.two_findings()
+        with self.assertRaisesRegex(store.StoreError, "no finding"):
+            st.set_verdict("demo", first[:7], "real")
+        rows = st.findings("demo")
+        rows[1]["id"] = first[:8] + "0" * 8 if first[8:] != "0" * 8 else first[:8] + "1" * 8
+        st._save("demo", rows)
+        with self.assertRaisesRegex(store.StoreError, "fits 2 findings"):
+            st.set_verdict("demo", first[:8], "real")
+        self.assertEqual(st.set_verdict("demo", first, "real")["id"], first)
+
+    def test_a_commit_goes_with_real_only_and_the_next_answer_takes_it_back(self):
+        st, fid, _ = self.two_findings()
+        with self.assertRaisesRegex(store.StoreError, "repairs what is real"):
+            st.set_verdict("demo", fid, "not-a-bug", "a constant", "a" * 40)
+        st.set_verdict("demo", fid, "real", fixed_in="a" * 40)
+        self.assertNotIn("fixed_in", st.set_verdict("demo", fid, "real", "the repair does not hold"))
+
+    def test_a_repair_opens_an_accepted_one_again_and_keeps_its_reason_as_a_note(self):
+        st, first, second = self.two_findings()
+        st.set_verdict("demo", first, "accepted-risk", "waits for the next version")
+        st.set_status("demo", second, "fixed", "not reported again")
+        for row in st.set_verdicts("demo", [first, second], "real", fixed_in="a" * 40):
+            self.assertEqual((row["status"], row["reason"], len(row.get("notes", []))),
+                             ("open", "", 1) if row["id"] == first else ("fixed", "not reported again", 0))
+        note = st.findings("demo")[0]["notes"][0]
+        self.assertEqual((note["call"], note["verdict"], note["reason"]),
+                         ("mark", "accepted", "accepted-risk: waits for the next version"))
+
+    def test_real_without_a_repair_leaves_an_accepted_one_accepted(self):
+        """The owner may accept what the project calls real: the reason they wrote stands."""
+        st, fid, _ = self.two_findings()
+        st.set_status("demo", fid, "accepted", "local only, says the owner")
+        row = st.set_verdict("demo", fid, "real")
+        self.assertEqual((row["status"], row["reason"], "notes" in row), ("accepted", "local only, says the owner", False))
+
     def test_seen_again_keeps_the_answer(self):
         st, fid, _ = self.two_findings()
         st.set_verdict("demo", fid, "accepted-risk", "local only")
@@ -247,6 +293,22 @@ class Answers(Base):
         self.assertIn("answers from the projects (D-154): 1 real of 1", text)
         self.assertNotIn("synthetic-not-a-secret", text)   # no finding text leaves the store (D-065)
         self.assertNotIn("src/config.py", text)
+
+    def test_cli_marks_a_repair_that_its_repo_has(self):
+        st, first, second = self.two_findings()
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+        subprocess.run([*git[:3], "init", "-q"], check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "a repair"], check=True)
+        head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            mark = ["own", "mark", "--profile", "demo", "--store", str(self.root), "--as", "real", "--id", first[:8], second]
+            self.assertEqual(cli.main([*mark, "--fixed-in", "f" * 40]), 2)
+            self.assertFalse(any("verdict" in row for row in st.findings("demo")))
+            self.assertEqual(cli.main([*mark, "--fixed-in", head[:9]]), 0)
+            cli.main(["own", "show", "--profile", "demo", "--store", str(self.root)])
+        self.assertEqual({row["fixed_in"] for row in st.findings("demo")}, {head})
+        self.assertIn("2 of them are repaired, says the project, and stay open until the repair is read", out.getvalue())
 
 
 class Show(Base):

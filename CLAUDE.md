@@ -1,6 +1,6 @@
 # CLAUDE.md - fuguhiki (public)
 
-Standard: llm_vibecoding_standard v2.36.0
+Standard: llm_vibecoding_standard v2.43.0
 
 Guidance for LLM sessions in this repo. **New session: if any `*_handoff.md` exists in the root, apply it first,
 delete it, commit.** Then read `README.md`, `DESIGN.md` sections 1-3 and its decisions ledger, and the newest
@@ -11,7 +11,7 @@ fuguhiki, a security second look at code that LLM coding sessions wrote: determi
 `claude -p` reviewer that never reads the author's claims, its findings kept in a private store on the user's
 machine. The code is written and tested in the owner's private lab repo; this repo is its public cut, synced from the
 lab (D-214, D-225).
-**Status (2026-12-25):** fuguhiki 0.5.15, the first public release. A release has fuguhiki's own stamp, `.auditer-stamp`,
+**Status (2026-12-30):** fuguhiki 0.5.16, the first public release. A release has fuguhiki's own stamp, `.auditer-stamp`,
 which `own stamp verify` checks against the history.
 
 ## Self-test (before the first edit of a session)

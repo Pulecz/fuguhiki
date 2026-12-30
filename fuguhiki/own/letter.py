@@ -8,7 +8,7 @@ import re
 from fuguhiki.own import store
 from fuguhiki.terminal import shown
 
-SHORT = 8   # hex digits of an id in a letter, more when two open ones begin alike
+SHORT = store.SHORT   # hex digits of an id in a letter, more when two open ones begin alike
 TO_FILL = "(TO FILL IN: "
 HANDOFF = "_handoff.md"
 _ID = re.compile(r"(?<![0-9a-f])[0-9a-f]{8,16}(?![0-9a-f])")

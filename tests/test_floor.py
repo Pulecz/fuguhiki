@@ -507,7 +507,7 @@ class AliasesKeepTheFinding(Base):
     def test_split_rows_merge_into_the_oldest(self):
         first = self.st.record("demo", advisory(self.OLD))["id"]
         self.st.set_verdict("demo", first, "accepted-risk", "the first answer")
-        self.st.annotate("demo", first, "a note on the first")
+        self.st.annotate("demo", first, {"note": "on the first"})
         rows = self.st.findings("demo")
         split = dict(advisory(self.NEW), id=store.finding_id(advisory(self.NEW)), status="accepted",
                      reason="accepted-risk: the second answer", first_seen="9999-01-01T00:00:00Z",
@@ -519,7 +519,7 @@ class AliasesKeepTheFinding(Base):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual((row["id"], row["merged"], row["verdict_reason"]), (first, [split["id"]], "the second answer"))
-        self.assertEqual(row["notes"], ["a note on the first"])
+        self.assertEqual(row["notes"], [{"note": "on the first"}])
         self.assertIn("CVE-2026-147383", row["lines"][0])
         marked = self.st.set_verdict("demo", split["id"], "not-a-bug", "answered under the absorbed id")
         self.assertEqual(marked["id"], first)

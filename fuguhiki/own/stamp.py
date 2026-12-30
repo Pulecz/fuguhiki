@@ -13,7 +13,6 @@ import dataclasses
 import datetime
 import hashlib
 import hmac
-import itertools
 import os
 import pathlib
 import secrets
@@ -70,12 +69,12 @@ class Parts:
     ranges: int     # the runs over ranges that count
     held: list      # the files that were shown as they are at the pin
     unheld: list    # those a whole read would show and no read held at all
-    changed: list   # those that were read and are different now
-    since: list     # the commits at which those were read, the oldest first
-    broken: dict    # {run: status} of the runs without a full answer over files that are still to be read
+    changed: dict   # {path: the last commit at which it was read as it was there} of those that are different now
+    broken: dict    # {run: what is wrong} of the runs without a full answer over files that are still to be read
+    entry: tuple    # (run, status) when the last call over the entry points beside such reads was not OK, else ()
 
     def complete(self):
-        return not self.unheld and not self.changed
+        return not self.unheld and not self.changed and not self.entry
 
 
 def _shown(repo, head, files, known):
@@ -88,55 +87,105 @@ def _shown(repo, head, files, known):
     return {pair for pair in files if known[pair]}
 
 
-def in_parts(st, prof, sha):
-    """The tree at `sha` against all that the reviewer on the release model was shown, file by file (T-189, D-261), or None
-    when no run was over named files. A whole read and a part show a file as it is at their commit. A range shows what differs
-    between its two commits, so its new side is read where the old one was read, or was not there. Counting commits instead
-    would pass a file that was read after a line was taken out of it and before the line came back. A read that failed takes back
-    what earlier ones, a range too, had read of the same files (D-272)."""
-    runs = {}   # {run: (the number of its first row, of its last one, its rows)}
+def _runs(st, prof):
+    """{run: (the number of its first row, of its last one, its rows)} of the runs on the release model that asked the
+    reviewer's own question."""
+    runs = {}
     for number, row in enumerate(st.reviews(prof.name)):
         if row.get("model") == RELEASE_MODEL and review.pack_of(row) is None:
             began, _, rows = runs.get(row["run"], (number, number, []))
             runs[row["run"]] = began, number, [*rows, row]
-    if not any(rows[0].get("paths") for _, _, rows in runs.values()):
-        return None
-    lost, broken, good, known = {}, {}, [], {}   # lost: {(path, entry): the last row of a run that failed over it}
+    return runs
+
+
+def _old_side(repo, first):
+    """{path: its entry} of what the run of the log row `first` showed changes from, {} when it showed files whole, or None when
+    the commit of a range is gone. A file that `--unread` showed since a commit that is gone has the entry None, which nobody
+    read."""
+    if since := review.bases_of(first):
+        trees = {commit: review.tree_files(repo, commit) or {} for commit in set(since.values())}
+        return {path: trees[commit].get(path) for path, commit in since.items()}
+    if first.get("paths") or first.get("whole"):
+        return {}
+    return review.tree_files(repo, first["base"]) if first.get("base") else None
+
+
+def in_parts(st, prof, sha):
+    """`_by_file` when a run was over named files, else None: the commits then say what was read."""
+    runs = _runs(st, prof)
+    return _by_file(prof, sha, runs) if any(rows[0].get("paths") for _, _, rows in runs.values()) else None
+
+
+def unread(st, prof, pin):
+    """{path: the commit since which it is to be shown, None for all of it} of the files that no review holds as they are at `pin`:
+    what `own review --unread` reads (T-228, D-287). One range from the oldest read shows again what a later one has read."""
+    sha = review.resolve_range(prof.repo, None, pin)[1]
+    parts = _by_file(prof, sha, _runs(st, prof))
+    if not parts.held and not parts.changed:
+        raise review.ReviewError(f"no review of {prof.name} on {RELEASE_MODEL} to go on from: read it with --whole or --files first")
+    if not parts.unheld and not parts.changed:
+        raise review.ReviewError(f"every file that a review shows was read as it is at {sha[:12]}")
+    return {path: parts.changed.get(path) for path in sorted([*parts.unheld, *parts.changed])}
+
+
+def _by_file(prof, sha, runs):
+    """The tree at `sha` against all that the reviewer on the release model was shown, file by file (T-189, D-261), as `Parts`. A
+    whole read and a part show a file as it is at their commit. A range shows what differs between its two commits, so its new
+    side is read where the old one was read, or was not there; `--unread` does the same with a commit for each file. Counting
+    commits instead would pass a file that was read after a line was taken out of it and before the line came back. A read that
+    failed takes back what earlier ones, a range too, had read of the same files (D-272): all files of its run, or those of the
+    call alone where the calls count one by one (D-287)."""
+    lost, broken, good, known, entry = {}, {}, [], {}, ()   # lost: {(path, entry): the last row of a run that failed over it}
     for run, (began, ended, rows) in runs.items():
-        first, status = rows[0], store.run_status(rows)
+        first, status, calls = rows[0], store.run_status(rows), review.call_files(rows)
         paths, tree = first.get("paths"), review.tree_files(prof.repo, first["head"])
-        if status == "OK" and tree is not None:
-            good.append((began, first, tree))
-        elif paths:   # what failed after a file was read takes that read back, as with commits
-            broken[run] = status if tree is not None else "its commit is not in this repository", paths
-            lost |= {pair: max(ended, lost.get(pair, -1)) for pair in (tree or {}).items() if review.under(pair[0], paths)}
-    count, read, ranges, at = 0, set(), [], {}   # read: (path, entry); at: {path: (commit, entry)}
-    for began, first, tree in good:
-        head, paths, old = first["head"], first.get("paths"), {}
-        if not paths and not first.get("whole"):
-            old = review.tree_files(prof.repo, first["base"]) if first.get("base") else None
-            if old is None:
-                continue
-        held = {pair for pair in tree.items() if (not paths or review.under(pair[0], paths)) and old.get(pair[0]) != pair[1]
-                and lost.get(pair, -1) < began}
-        held = _shown(prof.repo, head, held, known)
-        if paths or first.get("whole"):
-            count, read = count + bool(paths), read | held
-            at |= {path: (head, entry) for path, entry in held}
+        over_entry = [row["status"] for row in rows if row.get("entry_points")]
+        if over_entry and (paths or over_entry[-1] == "OK"):   # a range that failed counts for nothing anyway
+            entry = () if over_entry[-1] == "OK" else (run, over_entry[-1])
+        if tree is None:
+            if paths:
+                broken[run] = "does not count: its commit is not in this repository", paths, ()
+            continue
+        fine = {name for state, names in (calls or {}).values() if state == "OK" for name in names}
+        if status == "OK":
+            good.append((began, first, tree, None))
+            continue
+        if not paths:
+            continue
+        if fine:
+            good.append((began, first, tree, fine))
+            count = sum(state == "OK" for state, _ in calls.values())
+            broken[run] = f"counts for {count} of its {first['parts']} calls, the others failed or were not made", paths, fine
         else:
-            ranges.append((old, held))
+            broken[run] = f"does not count: {status}", paths, ()
+        # what failed after a file was read takes that read back, as with commits; a call that was not made takes nothing back
+        bad = [name for state, names in calls.values() if state != "OK" for name in names] if calls else None
+        lost |= {pair: max(ended, lost.get(pair, -1)) for pair in tree.items()
+                 if (review.under(pair[0], paths) if bad is None else pair[0] in bad)}
+    count, read, spans = 0, set(), []   # read: (path, entry)
+    for began, first, tree, fine in good:
+        paths, old = first.get("paths"), _old_side(prof.repo, first)
+        if old is None:
+            continue
+        held = {pair for pair in tree.items() if (not paths or review.under(pair[0], paths)) and old.get(pair[0]) != pair[1]
+                and (fine is None or pair[0] in fine) and lost.get(pair, -1) < began}
+        held = _shown(prof.repo, first["head"], held, known)
+        count += bool(paths)
+        read |= {pair for pair in held if pair[0] not in old}
+        spans.append((old, {pair for pair in held if pair[0] in old}))
     size = -1
     while size < len(read):   # a range can start where another one ended
         size = len(read)
-        for old, new in ranges:
-            read |= {(path, entry) for path, entry in new if path not in old or (path, old[path]) in read}
+        for old, new in spans:
+            read |= {pair for pair in new if (pair[0], old[pair[0]]) in read}
     here = review.tree_files(prof.repo, sha)
-    held = [path for path, entry in here.items() if (path, entry) in read]
-    rest = review.whole_files(prof.repo, sha, [path for path, entry in here.items() if (path, entry) not in read])
-    changed, order = [path for path in rest if path in at], review.covered(prof.repo, None, sha)
-    since = sorted({at[path][0] for path in changed}, key=lambda head: order.index(head) if head in order else -1)
-    broken = {run: why for run, (why, paths) in broken.items() if any(review.under(path, paths) for path in rest)}
-    return Parts(count, len(ranges), held, [path for path in rest if path not in at], changed, since, broken)
+    held = [path for path, entry_ in here.items() if (path, entry_) in read]
+    rest = review.whole_files(prof.repo, sha, [path for path, entry_ in here.items() if (path, entry_) not in read])
+    changed = {path: first["head"] for _, first, tree, _ in good for path in rest if (path, tree.get(path)) in read}
+    broken = {run: why for run, (why, paths, fine) in broken.items()
+              if any(review.under(path, paths) and path not in fine for path in rest)}
+    ranges = sum(not first.get("paths") and not first.get("whole") for _, first, _, _ in good)
+    return Parts(count, ranges, held, [path for path in rest if path not in changed], changed, broken, entry)
 
 
 def by_folder(unheld, held):
@@ -191,13 +240,15 @@ def gate(st, prof, pin):
         unmet.append(f"or go on in parts (D-261), {parts.runs} read so far:")
         if parts.unheld:
             unmet.append(f"  {len(parts.unheld)} file(s) that no part held, by the names `own review --files` takes: "
-                         + ", ".join(by_folder(parts.unheld, parts.held + parts.changed)))
+                         + ", ".join(by_folder(parts.unheld, [*parts.held, *parts.changed])))
         if parts.changed:
-            ends = [head[:12] for head in (*parts.since, sha)]
-            unmet.append(f"  {len(parts.changed)} file(s) changed after they were read: `own review --range` for "
-                         + ", ".join(f"{old}..{new}" for old, new in itertools.pairwise(ends)))
-        unmet += [f"  the part read by {run} does not count: {status}; `own review --resume {run}` goes on with it"
-                  for run, status in parts.broken.items()]
+            unmet.append(f"  {len(parts.changed)} file(s) changed after they were read")
+        if parts.changed or parts.unheld and parts.held:
+            unmet.append(f"  `own review --unread --pin {sha[:12]}` reads these: each as it changed since it was last read, or all "
+                         "of a new one (D-287)")
+        unmet += [f"  the part read by {run} {why}; `own review --resume {run}` goes on with it" for run, why in parts.broken.items()]
+        if parts.entry:
+            unmet.append("  the call over the entry points of {0} is {1}: `own review --resume {0}` makes it again".format(*parts.entry))
     if not_ok:
         unmet.append(f"{len(not_ok)} commit(s) whose latest review is not OK")
     rows = st.findings(prof.name)

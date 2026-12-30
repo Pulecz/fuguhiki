@@ -55,6 +55,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="fuguhiki-pr-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "state")}))   # the lock (T-243)
         work = self.tmp / "work"
         work.mkdir()
         git(work, "init", "-q", "-b", "main")
