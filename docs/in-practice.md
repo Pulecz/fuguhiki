@@ -54,8 +54,8 @@ Each repair has a test that fails on the code before it. One of those tests foun
 - **That one look is enough.** It was the seventh at this project. The five before it had reported 25, 15, 12, 11 and 11 points,
   and what one of them had not seen stood there for the next.
 - **That the code is clean now.** Nobody knows what the eighth look would find.
-- **An independent judge.** Claude models wrote the code, found the faults, judged the reports and wrote the repairs. The first
-  of the seven had been found in reading by hand a little earlier, by a Claude session too. No human read it line by line.
+- **An independent judge.** Claude models wrote the code, found the faults, judged the reports and wrote the repairs. One of the
+  seven, the pipe, had been found in reading by hand a little earlier, by a Claude session too. No human read it line by line.
 - **That every report is true.** Here all nine were. In general some are not: see
   [what was measured](../README.md#which-models-were-measured).
 - **A comparison.** No other tool read the same commits.
