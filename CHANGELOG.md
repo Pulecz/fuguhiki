@@ -15,7 +15,7 @@ of the review cache key (principle 7), so a bump re-reviews anything resumed fro
 - A review over named files that met its limit counts for the calls it finished, for the gate and for `own settle` (T-237,
   D-287).
 - `own settle`, and `own review` at its end: a repaired finding is closed when a later review was shown its file and did not
-  report it again. A HIGH one is only named (T-217, D-275).
+  report it again. One report after the repair, from any run, keeps it open. A HIGH one is only named (T-217, D-275).
 - `own mark` takes several ids, and `--fixed-in COMMIT` records a repair (D-274).
 - `own review --resume RUN --limit N`: N counts the whole run, with what it has used before. When nothing fits any more, no
   call is made and the message names the number for N more. A run that goes on says first what it has used and which calls it

@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0024 | 2026-12-30 | A report counts in whatever log it stands | this commit | D-275 corrected |
 | 0023 | 2026-12-30 | fuguhiki 0.5.16: a read closes the repairs it answered | this commit | D-274, D-275, D-279, D-285, D-287, D-289, D-292, D-293 |
 | 0022 | 2026-12-25 | One rule for what a range shows | this commit | D-272 amended |
 | 0021 | 2026-12-25 | Only what was shown was read | this commit | D-272; D-261 |

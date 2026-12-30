@@ -67,8 +67,11 @@ def settle(st, prof, write=True):
     """Close what the runs in the log have answered; with `write` False only say what would be closed. A `Settled`."""
     rows = [row for row in st.findings(prof.name) if row["status"] == "open" and row.get("fixed_in")]
     out, runs = Settled(), _runs(st, prof.name) if rows else []
-    # The call over the entry points asks the ordinary question, and its log is one of its own: it can have found a finding.
-    entry = {fid for row in st.reviews(prof.name, log=review.ENTRY_LOG) for fid in row.get("finding_ids") or ()}
+    # The call over the entry points asks the ordinary question, and its log is one of its own: it can have found a finding, and
+    # it can report one again. It closes none, so it is no run of `runs`.
+    alone = [_Run(row["run"], row, False, set(row.get("finding_ids") or ()))
+             for row in (st.reviews(prof.name, log=review.ENTRY_LOG) if rows else ())]
+    entry = {fid for run in alone for fid in run.ids}
     files = sorted({row["file"] for row in rows})
 
     @functools.cache
@@ -95,7 +98,7 @@ def settle(st, prof, write=True):
     for row in rows:
         fid, ids, commit = row["id"], {row["id"], *row.get("merged", ())}, row["fixed_in"]
         packs = {review.pack_of(run.first) for run in runs if run.ids & ids} | ({None} if ids & entry else set())
-        again = [run for run in runs if run.ids & ids and holds(commit, run.first["head"])]
+        again = [run for run in alone + runs if run.ids & ids and holds(commit, run.first["head"])]
         read = [run for number, run in enumerate(runs) if run.good and review.pack_of(run.first) in packs
                 and (repair_read(commit, run.first, row["file"]) and row["file"] in shown(number)
                      or holds(commit, run.first["head"]) and row["file"] in read_whole(number))]

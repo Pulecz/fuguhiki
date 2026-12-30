@@ -1810,6 +1810,18 @@ class Settle(Base):
         self.part("app")
         self.assertEqual(self.settled(), ((1, 0, 0, 0), "fixed"))
 
+    def test_the_call_over_the_entry_points_reports_after_the_repair_and_it_stays_open(self):
+        self.found()
+        self.part("app", output=answer_events("FLAGGED", [self.FOUND]))
+        log = self.st.root / "reviews" / "demo" / "log.jsonl"
+        first, second = log.read_text().splitlines(keepends=True)
+        log.write_text(first)
+        log.with_name(review.ENTRY_LOG).write_text(second)
+        run = self.st.reviews("demo", log=review.ENTRY_LOG)[0]["run"]
+        self.part("app")   # says nothing of it
+        self.assertEqual(settle.settle(self.st, self.prof).again, {self.fid: run})
+        self.assertEqual(self.settled(), ((0, 0, 1, 0), "open"))
+
     def test_a_file_that_the_call_over_the_entry_points_read_whole_is_answered(self):
         """D-289: the range begins after the repair, and only the lines that came back say what that call has read."""
         self.found()
