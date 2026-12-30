@@ -32,8 +32,10 @@ first. [One such look, from the report to the repair](docs/in-practice.md): what
 what it does not show.
 
 ## Start
-From the AUR, the package `fuguhiki`; it brings the scanners and the command `fuguhiki`. Or run it from a checkout:
+Run it from a checkout. **There is no package yet:** `fuguhiki` comes to the AUR with the first tagged version, and anything of
+that name there before it is not this project's.
 ```
+git clone https://github.com/Pulecz/fuguhiki.git && cd fuguhiki
 pacman -S --needed python git bubblewrap gitleaks osv-scanner shellcheck zizmor actionlint eslint deno cargo-fuzz
 python -m fuguhiki --help
 ```
@@ -50,7 +52,8 @@ install -Dm600 contrib/profile.toml.example ~/.local/state/fuguhiki/own/profiles
 python -m fuguhiki own floor --profile example    # the scanners; no model is called
 python -m fuguhiki own show --profile example
 ```
-The package has the template as `/usr/share/fuguhiki/profile.toml.example`. `fuguhiki own --help` lists the rest.
+`python -m fuguhiki own --help` lists the rest. The package will bring the scanners, the command `fuguhiki` and that template,
+as `/usr/share/fuguhiki/profile.toml.example`.
 
 ## What it never does
 - It never runs the code it audits outside a sandbox: upstream and fork code is read as data, never built or run.

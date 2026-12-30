@@ -51,7 +51,7 @@ Each repair has a test that fails on the code before it. One of those tests foun
 [ef01ed0](https://github.com/Pulecz/llm_slop_rules/commit/ef01ed0).
 
 ## What this does not show
-- **That one look is enough.** It was the seventh at this project. The five before it had reported 25, 15, 12, 11 and 11 points,
+- **That one look is enough.** It was the seventh at this project. The six before it had reported 55, 31, 18, 12, 14 and 11 points,
   and what one of them had not seen stood there for the next.
 - **That the code is clean now.** Nobody knows what the eighth look would find.
 - **An independent judge.** Claude models wrote the code, found the faults, judged the reports and wrote the repairs. One of the
