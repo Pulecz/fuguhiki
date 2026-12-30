@@ -13,6 +13,44 @@ dangerous: it may contain hallucinated code.
 **It has not earned trust yet.** Its reviewers were measured on a few labelled sets by the same model family that wrote
 it. An empty report never means "safe". Cite a result no more strongly than that.
 
+## What you get
+A list of what is wrong, with the place. This made-up project greets every new issue with a workflow, and whoever opens an issue
+can run a command there by its title. The scanners need no model for that (both outputs shortened):
+```
+$ fuguhiki own floor --profile site
+  gitleaks 8.30.1-1: ran; 0 reported, 0 stored
+  zizmor 1.33.1-1: ran; 3 reported, 1 stored
+  actionlint 1.7.12-1: ran; 1 reported, 1 stored
+$ fuguhiki own show --profile site
+site: 2 open (HIGH 1, MEDIUM 1) in 1 kind(s)
+  .github/workflows/greet.yml
+    54c010023f70bee1 HIGH     template-injection at line 10: name: Say hello run: | echo "New issue: ${{ github.event...
+    9113938fdf7b5a5c MEDIUM   expression at line 11: "github.event.issue.title" is potentially untrusted. avoid using it...
+```
+`own review` is the second half: a model reads the code for what no scanner knows. It uses tokens, and `--plan` says how many
+first.
+
+## Start
+From the AUR, the package `fuguhiki`; it brings the scanners and the command `fuguhiki`. Or run it from a checkout:
+```
+pacman -S --needed python git bubblewrap gitleaks osv-scanner shellcheck zizmor actionlint eslint deno cargo-fuzz
+python -m fuguhiki --help
+```
+- `shellcheck-bin` from the AUR can stand in for `shellcheck`, without its Haskell libraries.
+- `cargo-fuzz` is needed only for `own fuzz`.
+- The reviewer needs the `claude` command line from the AUR's `claude-code` package, logged in to a Claude
+  subscription. The sandbox binds that package's `/opt/claude-code`, so the native installer's copy under
+  `~/.local` is not seen.
+- API-key billing is off unless `~/.config/fuguhiki/billing.toml` turns it on (`contrib/billing.toml.example`).
+
+A project is described by a profile. From a checkout, with the name `example`:
+```
+install -Dm600 contrib/profile.toml.example ~/.local/state/fuguhiki/own/profiles/example.toml   # then set `repo` in it
+python -m fuguhiki own floor --profile example    # the scanners; no model is called
+python -m fuguhiki own show --profile example
+```
+The package has the template as `/usr/share/fuguhiki/profile.toml.example`. `fuguhiki own --help` lists the rest.
+
 ## What it never does
 - It never runs the code it audits outside a sandbox: upstream and fork code is read as data, never built or run.
 - It never merges or pushes anything.
@@ -23,6 +61,21 @@ it. An empty report never means "safe". Cite a result no more strongly than that
   installed `claude` obeys.
 - It never calls a model on a timer. Every review is started by hand, and `--plan` shows its size in tokens
   first, calling nothing.
+
+## Platforms
+Arch Linux only. The code assumes Arch, not only the docs:
+- every scanner runs from `/usr/bin`, so a copy elsewhere cannot stand in for it;
+- versions are read from pacman;
+- the sandbox mirrors Arch's filesystem and the AUR's Claude Code package.
+
+Elsewhere:
+- **Other Linux distributions** are not supported yet. Debian, Ubuntu and Fedora package none of osv-scanner,
+  zizmor, actionlint, deno and cargo-fuzz.
+- **macOS, FreeBSD and native Windows** are not supported. They have no bubblewrap, so there is no sandbox, and
+  without the sandbox there is no review.
+- **WSL 2 running Arch** is untested.
+
+`RESEARCH_platforms.md` lists every dependency per platform, with its version as of 2026-12-17.
 
 ## Two modes
 - **Your own projects.** `own floor` runs the scanners (gitleaks, osv-scanner, shellcheck, zizmor, actionlint,
@@ -81,37 +134,6 @@ reports on the 6 commits without a plant, grouped by file and kind; each was rea
 - Not measured: every other model, Claude Sonnet 5.6 and Claude Haiku 5.5 among them. `--model` accepts them; nothing
   here says how well they review.
 
-## Platforms
-Arch Linux only. The code assumes Arch, not only the docs:
-- every scanner runs from `/usr/bin`, so a copy elsewhere cannot stand in for it;
-- versions are read from pacman;
-- the sandbox mirrors Arch's filesystem and the AUR's Claude Code package.
-
-Elsewhere:
-- **Other Linux distributions** are not supported yet. Debian, Ubuntu and Fedora package none of osv-scanner,
-  zizmor, actionlint, deno and cargo-fuzz.
-- **macOS, FreeBSD and native Windows** are not supported. They have no bubblewrap, so there is no sandbox, and
-  without the sandbox there is no review.
-- **WSL 2 running Arch** is untested.
-
-`RESEARCH_platforms.md` lists every dependency per platform, with its version as of 2026-12-17.
-
-## Install
-From the AUR, the package `fuguhiki`; it brings the scanners and the command `fuguhiki`. Or run it from a checkout:
-```
-pacman -S --needed python git bubblewrap gitleaks osv-scanner shellcheck zizmor actionlint eslint deno cargo-fuzz
-python -m fuguhiki --help
-```
-- `shellcheck-bin` from the AUR can stand in for `shellcheck`, without its Haskell libraries.
-- `cargo-fuzz` is needed only for `own fuzz`.
-- The reviewer needs the `claude` command line from the AUR's `claude-code` package, logged in to a Claude
-  subscription. The sandbox binds that package's `/opt/claude-code`, so the native installer's copy under
-  `~/.local` is not seen.
-- API-key billing is off unless `~/.config/fuguhiki/billing.toml` turns it on (`contrib/billing.toml.example`).
-
-Start with `fuguhiki own --help`. A project is described by a profile; its template is `contrib/profile.toml.example`,
-in the package `/usr/share/fuguhiki/profile.toml.example`.
-
 ## Why not ...
 Open tools that do part of this, from a survey of 2026-10-23; none was installed or run for it. Each by its own
 description:
@@ -125,6 +147,16 @@ description:
 
 Here, differently: a flag from a deterministic rule that no model verdict can clear, a reviewer that never sees the
 author's claims and runs in a sandbox, and a release stamp another tool can verify.
+
+## Related projects
+| project | what it is for |
+|---|---|
+| [llm_slop_rules](https://github.com/Pulecz/llm_slop_rules) | rules and checks for building software with a coding agent |
+| [llm_lessons_learned](https://github.com/Pulecz/llm_lessons_learned) | what coding agents got wrong, in eight kinds of code |
+| [bench_kit](https://github.com/Pulecz/bench_kit) | benchmarks of Linux desktop programs, from the outside |
+| [vodlore](https://github.com/Pulecz/vodlore) | a searchable website made from a streamer's YouTube archive |
+
+All of them follow llm_slop_rules, and its hook can run `own fast` before each commit.
 
 ## Details
 `DESIGN.md` holds the design and the decisions behind it, and `JOURNAL.md` what changed and why. Each command's
