@@ -1,6 +1,6 @@
 # CLAUDE.md - fuguhiki (public)
 
-Standard: llm_vibecoding_standard v2.43.0
+Standard: llm_vibecoding_standard v2.43.2
 
 Guidance for LLM sessions in this repo. **New session: if any `*_handoff.md` exists in the root, apply it first,
 delete it, commit.** Then read `README.md`, `DESIGN.md` sections 1-3 and its decisions ledger, and the newest
