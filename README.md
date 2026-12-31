@@ -159,6 +159,8 @@ author's claims and runs in a sandbox, and a release stamp another tool can veri
 | [llm_lessons_learned](https://github.com/Pulecz/llm_lessons_learned) | what coding agents got wrong, in eight kinds of code |
 | [bench_kit](https://github.com/Pulecz/bench_kit) | benchmarks of Linux desktop programs, from the outside |
 | [vodlore](https://github.com/Pulecz/vodlore) | a searchable website made from a streamer's YouTube archive |
+| [blik](https://github.com/Pulecz/blik) | a fast viewer and sorter for pictures and videos, driven by the keyboard |
+| [stream_ride](https://github.com/Pulecz/stream_ride) | a small browser game: ride a bicycle and film it, both at once |
 
 All of them follow llm_slop_rules, and its hook can run `own fast` before each commit.
 

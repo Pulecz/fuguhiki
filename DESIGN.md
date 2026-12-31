@@ -93,3 +93,4 @@ the owner's projects only; no other setup has been tried (D-221).
 | D-289 | 2026-12-27 | The call over the entry points answers for the files that it read to their last line (amends D-275). `own settle` takes them from the saved events of the call. |
 | D-292 | 2026-12-29 | The answer "real" with a repair commit opens an accepted finding again, its reason kept as a note. Before, the repair of an accepted finding was never confirmed by a read. |
 | D-293 | 2026-12-29 | Model calls of two runs never overlap, whatever project they are for. The first run holds a lock in the private store, which the system gives back when the process ends; a second one says who holds it and makes no call. Against: a day with several reads takes longer. |
+| D-296 | 2026-12-31 | What a session commits here it pushes at once: `main` alone, never with force, and no tag (amends D-042). Ruled by pulec on 2026-12-30. Against: a mistake is public before anybody else has seen it. |

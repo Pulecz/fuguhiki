@@ -1,6 +1,6 @@
 # CLAUDE.md - fuguhiki (public)
 
-Standard: llm_vibecoding_standard v2.43.2
+Standard: llm_vibecoding_standard v2.43.6
 
 Guidance for LLM sessions in this repo. **New session: if any `*_handoff.md` exists in the root, apply it first,
 delete it, commit.** Then read `README.md`, `DESIGN.md` sections 1-3 and its decisions ledger, and the newest
@@ -11,7 +11,7 @@ fuguhiki, a security second look at code that LLM coding sessions wrote: determi
 `claude -p` reviewer that never reads the author's claims, its findings kept in a private store on the user's
 machine. The code is written and tested in the owner's private lab repo; this repo is its public cut, synced from the
 lab (D-214, D-225).
-**Status (2026-12-30):** fuguhiki 0.5.16, the first public release. A release has fuguhiki's own stamp, `.auditer-stamp`,
+**Status (2026-12-31):** fuguhiki 0.5.16, the first public release. A release has fuguhiki's own stamp, `.auditer-stamp`,
 which `own stamp verify` checks against the history.
 
 ## Self-test (before the first edit of a session)
@@ -31,7 +31,8 @@ Answer from the docs, not from memory; a miss means re-read, not edit.
 - Findings live in a private store outside every repository; nothing describing an open finding goes into a tracked
   file (D-065). Reason: a public repository must not disclose an unfixed weakness.
 - Only projects that are public are named here. Reason: the lab's runs are on private projects.
-- A session never pushes; the owner pushes (D-042). Reason: the remote and its key are the owner's.
+- A session pushes `main` alone, at once, never with force and never a tag; the rest is the owner's (D-042, D-296). Reason: a
+  repair that lies here helps nobody, and a push with force takes away what others have.
 - The interpreter is `python`, never a versioned name (`tests/test_interpreter_name.py`). Reason: Arch's `python`
   package is the one supported (D-221).
 

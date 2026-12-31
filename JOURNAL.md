@@ -6,6 +6,7 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
+| 0026 | 2026-12-31 | The scripts of llm_slop_rules 2.43.6 | this commit | D-296 |
 | 0025 | 2026-12-30 | The scripts of llm_slop_rules 2.43.2 | this commit | - |
 | 0024 | 2026-12-30 | A report counts in whatever log it stands | this commit | D-275 corrected |
 | 0023 | 2026-12-30 | fuguhiki 0.5.16: a read closes the repairs it answered | this commit | D-274, D-275, D-279, D-285, D-287, D-289, D-292, D-293 |
