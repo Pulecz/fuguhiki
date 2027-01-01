@@ -1,11 +1,12 @@
 format = 1
-fuguhiki = "0.5.16"
-date = "2026-12-31"
+fuguhiki = "0.5.19"
+date = "2027-01-01"
 project = "fuguhiki"
-commit = "cdd136296dccbd0d569989459cfc5b7c48e496f9"
+commit = "e96a9bd751631686d7b5eb226cefc408bae64560"
 floor = "actionlint 1.7.12-1, deno lint 2.9.10-1, eslint 10.17.0-1, gitleaks 8.30.1-1, osv-scanner 2.8.1-1, shellcheck 0.12.0-11, zizmor 1.33.1-1"
-review = "43 commits by range runs"
-fixed = 199
-accepted = 3
+review = "52 commits by range runs"
+fixed = 208
+accepted = 4
 open = 0
-mac = "422647acfd9af55015ed10b5fc66ff824ae24a0271d9d6b22266b9dbce4dbf49"
+# waits: LOW fuguhiki/own/review.py: a file that is called like one of four lockfiles is named to the reviewer and not shown, whatever its mode and its content are
+mac = "5609d8aba953e2b222e22bfbce224488898bccdb275915524bb9c51f0e8dd09f"
