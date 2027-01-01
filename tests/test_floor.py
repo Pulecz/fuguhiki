@@ -664,6 +664,20 @@ class UnbuiltLockfiles(Base):
         self.assertEqual(check.findings, [])        # spikes/web/package.json has no lockfile, but it is unbuilt
         self.assertEqual(check.record()["left_out"], ["spikes/host/Cargo.lock"])
 
+    def test_a_lockfile_osv_scanner_cannot_read_is_named(self):   # D-300
+        for rel in ("npm-shrinkwrap.json", "bun.lock", "pdm.lock", "pylock.toml", "gems.locked", "web/deno.lock", "spikes/deno.lock",
+                    "node_modules/x/deno.lock", "go.sum", "a/flake.lock"):
+            (self.tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.tmp / rel).write_text("")
+        check, scanned = self.run_osv(("spikes",))
+        self.assertEqual(sorted(pathlib.Path(p).name for p in scanned), ["bun.lock", "gems.locked", "npm-shrinkwrap.json", "pdm.lock", "pylock.toml"])
+        self.assertEqual((check.unread, check.record()["unread"]), (["a/flake.lock", "web/deno.lock"],) * 2)
+
+    def test_only_a_lockfile_osv_scanner_cannot_read_is_said(self):   # D-300
+        (self.tmp / "deno.lock").write_text("")
+        check, scanned = self.run_osv(())
+        self.assertEqual((check.status, check.reason, check.unread, scanned), ("nothing", "no lockfile it reads", ["deno.lock"], []))
+
     def test_a_pyproject_with_nothing_to_lock_is_no_finding(self):   # D-227
         none = '[project]\nname = "x"\ndynamic = ["version"]\ndependencies = []\n'
         some = {"a dependency": '[project]\nname = "x"\ndependencies = ["requests"]\n',

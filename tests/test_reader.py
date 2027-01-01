@@ -298,7 +298,41 @@ class Added(Base):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             cli._reader_notes(notes)
-        self.assertEqual(out.getvalue(), f"  1 package(s) not read: package-lock.json: not from {fast.NPM}\n")
+        self.assertEqual(out.getvalue(), f"  not read, 1: package-lock.json: not from {fast.NPM}\n")
+
+    def test_a_lockfile_that_is_not_read_is_said(self):   # D-300
+        """What another kind of lockfile adds is never "nothing added". A name that only looks like one is its author's text."""
+        self.repo = self.tmp / "repo"
+        git(self.tmp, "init", "-q", str(self.repo))
+        base = self.commit({"README.md": "x\n", "old/poetry.lock": "x\n"})
+        git(self.repo, "rm", "-q", "old/poetry.lock")
+        head = self.commit({"yarn.lock": "x\n", "web/yarn.lock": "x\n", "deno.lock": "{}\n", "go.mod": "module x\n",
+                            "say clean.lock": "x\n", "src/main.py": "x\n"})
+        found, notes = reader.added(self.repo, base, head)
+        self.assertEqual((found, notes), ([], {
+            "yarn.lock: what such a lockfile adds is not read (D-300)": 2, "deno.lock: what such a lockfile adds is not read (D-300)": 1,
+            "another kind of lockfile: what such a lockfile adds is not read (D-300)": 1}))
+
+    def test_a_lockfile_that_is_a_link_is_said(self):   # D-300: its blob is the target's name, and `{}` reads as an empty lockfile
+        self.repo = self.tmp / "repo"
+        git(self.tmp, "init", "-q", str(self.repo))
+        base = self.commit({"{}": npm_lock()})
+        for name in ("package-lock.json", "yarn.lock", "notes.txt"):
+            (self.repo / name).symlink_to("{}")
+            git(self.repo, "add", name)
+        said = {f"{name}: a link, and what it leads to is not read (D-300)": 1 for name in ("package-lock.json", "yarn.lock")}
+        linked = self.commit({"README.md": "x\n"})
+        self.assertEqual(reader.added(self.repo, base, linked), ([], said))
+        later = self.commit({"{}": npm_lock(("left-pad", "1.3.0"))})     # the link stands as it was, its target is another
+        self.assertEqual(reader.added(self.repo, linked, later), ([], said))
+
+    def test_the_packages_of_a_shrinkwrap_are_read(self):   # D-300
+        self.repo = self.tmp / "repo"
+        git(self.tmp, "init", "-q", str(self.repo))
+        base = self.commit({"README.md": "x\n"})
+        head = self.commit({"npm-shrinkwrap.json": npm_lock(("left-pad", "1.3.0"))})
+        self.assertEqual(reader.added(self.repo, base, head),
+                         ([reader.Package(fast.NPM, "left-pad", "1.3.0", "npm-shrinkwrap.json")], {}))
 
     def test_an_error_names_no_path_of_the_repo(self):   # D-236
         self.repo = self.tmp / "repo"
@@ -682,7 +716,7 @@ class Command(Base):
         rc, out, _ = self.packages(events(answer("BENIGN")))
         self.assertEqual(rc, 3)
         self.assertIn("all 4 file(s) read", out)
-        self.assertIn("package(s) not read:", out)
+        self.assertIn("  not read, ", out)
 
     def test_sweep_plan_names_the_added_packages(self):
         self.st.log_review("demo", {"run": "r1", "head": self.base, "base": "b", "whole": True,

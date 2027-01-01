@@ -36,7 +36,7 @@ import urllib.request
 import zipfile
 
 from fuguhiki import __version__, cleanup, invoke
-from fuguhiki.own import fast, review, store
+from fuguhiki.own import fast, floor, review, store
 from fuguhiki.terminal import shown
 
 REGISTRIES = (fast.NPM, fast.PYPI)   # what S19 measured; a crate or a Go module is named as not read (D-195)
@@ -55,6 +55,7 @@ ANSWER_SECONDS = 300
 QUOTE_MIN = 8                         # an evidence line shorter than this proves nothing
 AGENT = f"fuguhiki/{__version__} (added-package reader)"
 VERDICTS = ("MALICIOUS", "SUSPICIOUS", "BENIGN", "INCONCLUSIVE")
+KNOWN = (*floor.LOCKFILES, "deno.lock", "go.sum", "go.work.sum")   # the lockfiles a note calls by name
 FLAGGING = VERDICTS[:2]
 KINDS = ("exfiltration", "download-exec", "decode-exec", "persistence", "surveillance", "destruction", "obfuscation",
          "mismatch", "other")
@@ -204,15 +205,37 @@ def _blob(repo, rev, path):
         return None   # the lockfile is absent at that end of the range
 
 
+def _pins(rel):
+    """Whether a path's name is a lockfile's, one that is read here or not (D-300)."""
+    name = pathlib.PurePosixPath(rel).name
+    return name in fast.VETTED or fast.not_vetted(name)
+
+
+def _kind(rel):
+    """How a note calls a lockfile: a name that only looks like one is its author's text (D-065)."""
+    name = pathlib.PurePosixPath(rel).name
+    return name if name in KNOWN else "another kind of lockfile"
+
+
 def added(repo, base, head):
     """([Package], notes): the npm and PyPI packages that `base..head` adds to its lockfiles, at the versions head
     pins, and how many it adds that the reader does not read, counted per kind of lockfile and reason. The notes are
     printed where a model session reads them, and a path or a name in a lockfile is its author's text (D-065)."""
     found, notes = [], collections.Counter()
+    links = set()
+    for rel, (mode, _) in (review.tree_files(repo, head) or {}).items():
+        if mode == fast.LINK_MODE.decode():
+            links.add(rel)
+            if _pins(rel):   # the range changed it or not: what it leads to may have been changed
+                notes[f"{_kind(rel)}: a link, and what it leads to is not read (D-300)"] += 1
     for rel in review.changed_files(repo, base, head):
         lockfile = pathlib.PurePosixPath(rel).name
         registry = fast.VETTED.get(lockfile)
+        if rel in links:
+            continue
         if registry is None:
+            if _pins(rel) and _blob(repo, head, rel) is not None:
+                notes[f"{_kind(rel)}: what such a lockfile adds is not read (D-300)"] += 1
             continue
         old_text = (_blob(repo, base, rel) or b"").decode("utf-8", "replace")
         new_text = (_blob(repo, head, rel) or b"").decode("utf-8", "replace")

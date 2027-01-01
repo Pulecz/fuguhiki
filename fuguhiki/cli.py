@@ -351,6 +351,8 @@ def _floor_report(prof, done):
             say(f"    databases downloaded: {', '.join(f'{k} {v}' for k, v in c.databases.items())}")
         if c.left_out:
             say(f"    left out, the profile's unbuilt_lockfiles (D-224): {', '.join(c.left_out)}")
+        if c.unread:
+            say(f"    not scanned, lockfiles of a kind osv-scanner is not given (D-300): {', '.join(c.unread)}")
         if c.silenced:
             say(f"    told to be quiet by a comment on {c.silenced} line(s) of the tree (D-230)")
     closing = "statuses kept: a fork's are its workbench's (D-106)" if prof.fork else \
@@ -707,7 +709,7 @@ def _review(args):
 
 def _reader_notes(notes):
     for note, n in sorted(notes.items()):
-        say(f"  {n} package(s) not read: {note}")
+        say(f"  not read, {n}: {note}")
 
 
 def _packages(args, base, head, claude="claude", wrap=None):

@@ -34,10 +34,15 @@ from fuguhiki import cleanup, gitrange, sandbox
 
 BIN = pathlib.Path("/usr/bin")
 TIMEOUT = 900
-LOCKFILES = ("Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.mod", "uv.lock", "poetry.lock",
-             "Pipfile.lock", "requirements.txt", "composer.lock", "Gemfile.lock")
-MANIFESTS = {"Cargo.toml": ("Cargo.lock",), "package.json": ("package-lock.json", "pnpm-lock.yaml", "yarn.lock"),
-             "pyproject.toml": ("uv.lock", "poetry.lock", "requirements.txt", "Pipfile.lock")}
+LOCKFILES = ("Cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "go.mod",
+             "uv.lock", "poetry.lock", "pdm.lock", "pylock.toml", "Pipfile.lock", "requirements.txt", "composer.lock",
+             "Gemfile.lock", "gems.locked")   # what osv-scanner 2.8.1 reads of the languages checked here (D-300)
+MANIFESTS = {"Cargo.toml": ("Cargo.lock",),
+             "package.json": ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"),
+             "pyproject.toml": ("uv.lock", "poetry.lock", "pdm.lock", "pylock.toml", "requirements.txt", "Pipfile.lock")}
+# A name that says "I pin packages", for tools that are not on the list: such a file is named as not read, never passed over
+PINS = re.compile(r".+\.lock(?:b|ed|file)?|(?:.*[-._])?lock\.(?:json|ya?ml|toml)|pylock\..+\.toml|requirements.*\.txt"
+                  r"|package\.resolved|go\.work\.sum|.+\.freeze|npm-shrinkwrap\.json", re.I | re.S)
 VENDORED = re.compile(r"(^|/)(node_modules|vendor|third_party)/")
 DENO_REFUSE = ("deno.json", "deno.jsonc")   # a config can load a lint plugin: a fork's is refused (D-086, D-210)
 DENO_SECURITY = ("no-eval",)
@@ -67,6 +72,7 @@ class Check:
     databases: dict = dataclasses.field(default_factory=dict)  # osv-scanner: ecosystem -> download date (UTC)
     left_out: list = dataclasses.field(default_factory=list)   # osv-scanner: the profile's unbuilt lockfiles (D-224)
     silenced: int = 0           # lines on which the tree tells the tool to be quiet, and it is (D-230)
+    unread: list = dataclasses.field(default_factory=list)     # osv-scanner: lockfiles of a kind it is not given (D-300)
 
     def record(self):
         out = {"version": self.version, "status": self.status, "reason": self.reason, "raw": self.raw,
@@ -77,6 +83,8 @@ class Check:
             out["left_out"] = self.left_out
         if self.silenced:
             out["silenced"] = self.silenced
+        if self.unread:
+            out["unread"] = self.unread
         return out
 
 
@@ -406,6 +414,12 @@ def declares_no_dependency(path):
     return not any(listed) and not dynamic and not any("depend" in key or key == "group" for t in tools for key in t)
 
 
+def other_lockfile(path):
+    """Whether a file's name says that it pins packages for a tool that `LOCKFILES` does not know (D-300)."""
+    name = path.rsplit("/", 1)[-1]
+    return name not in LOCKFILES and PINS.fullmatch(name) is not None
+
+
 def missing_lockfiles(tree, left_out=()):
     """D-071: a manifest with no lockfile beside it or in a parent directory (a workspace root) is a finding; one under
     the profile's unbuilt lockfiles (`left_out`, D-224) is not, nor a pyproject.toml with nothing to lock (D-227)."""
@@ -435,10 +449,12 @@ def run_osv(tree, scratch, env, cache, left_out=()):
     lockfiles = _files(tree, lambda p: os.path.basename(p) in LOCKFILES and not VENDORED.search(p))
     check.left_out = [lock for lock in lockfiles if unbuilt(lock, left_out)]
     lockfiles = [lock for lock in lockfiles if not unbuilt(lock, left_out)]
+    check.unread = sorted(_files(tree, lambda p: other_lockfile(p) and not VENDORED.search(p) and not unbuilt(p, left_out)))
     unpinned = missing_lockfiles(tree, left_out)
     if not lockfiles:
         check.status, check.findings = "nothing", unpinned
-        check.reason = "no lockfile" + (f" ({len(check.left_out)} left out as unbuilt, D-224)" if check.left_out else "")
+        check.reason = "no lockfile" + " it reads" * bool(check.unread) + \
+            (f" ({len(check.left_out)} left out as unbuilt, D-224)" if check.left_out else "")
         return check
     # No call analysis (D-212): Go's runs `go` outside the sandbox, which fetches modules and, under Arch's
     # GOTOOLCHAIN=auto, a toolchain a go.mod names; Rust's runs build scripts. The advisories found are the same.

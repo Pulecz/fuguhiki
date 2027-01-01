@@ -4,6 +4,15 @@ Versions per DESIGN's scope ladder (D-105, amended by D-113: 0.2 the floor, 0.3 
 stamp, 0.5 the sweep by hand + fuzzing (D-115), 1.0.0 every Trust status row passes). `__version__` is also part
 of the review cache key (principle 7), so a bump re-reviews anything resumed from an older run.
 
+## 0.5.18 - 2027-01-01
+- `npm-shrinkwrap.json` is read like `package-lock.json`, by the commit hook, the scanners and the package reader. npm before
+  version 12 takes it instead of the other when both are there (D-300).
+- A package in a `uv.lock` under `[[distribution]]`, or in an old `Cargo.lock` under `[root]`, is checked like any other. uv and
+  cargo read both (D-300).
+- A lockfile that is not read is always named: by the commit hook, by the scanners, and by `own review --packages`, which then
+  ends with 3 and not with 0. That holds for a kind nobody here knows, and for a lockfile that is a link (D-300).
+- The advisories of `bun.lock`, `pdm.lock`, `pylock.toml` and `gems.locked` are looked up too (D-300).
+
 ## 0.5.17 - 2027-01-01
 - The scripts copied from llm_slop_rules are those of 2.44.2, the version that has its stamp. Three weaknesses that the copy of
   0.5.16 had are repaired in them. The program is the same (T-252).

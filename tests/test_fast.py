@@ -338,6 +338,30 @@ class Pass(unittest.TestCase):
                                         "`own fast --fetch-datadog`, D-140)"])
         self.assertEqual((result.blocked, fake.calls), ([], []))
 
+    def test_a_lockfile_of_a_kind_nobody_knows_here_is_named(self):   # D-300
+        names = ["bun.lock", "bun.lockb", "deno.lock", "gems.locked", "go.work.sum", "Package.resolved", "packages.lock.json",
+                 "pdm.lock", "pylock.dev.toml", "requirements-dev.txt", "web/Yarn.lock", "x/gradle.lockfile"]
+        for name in [*names, "go.mod", "clock.json", "lock.py", "blocked", "requirements.md"]:
+            self.stage(name, "x\n")
+        (self.repo / "poetry.lock").symlink_to("bun.lock")
+        git(self.repo, "add", "poetry.lock")
+        result, fake = self.run_fast()
+        self.assertEqual(sorted(n.split(" (")[0].removeprefix("not vetted: ") for n in result.notes), sorted([*names, "poetry.lock"]))
+        self.assertEqual((result.blocked, fake.calls), ([], []))
+
+    def test_a_shrinkwrap_is_read_as_a_package_lock(self):   # D-300: npm before 12 takes it instead of the other
+        self.stage("package-lock.json", self.npm_lock())
+        self.stage("npm-shrinkwrap.json", self.npm_lock(("no-such-npm", "1.0.0")))
+        self.assertEqual(self.blocking(self.run_fast()[0]), ["npm:no-such-npm"])
+
+    def test_a_package_under_another_key_is_read(self):   # D-300: uv's `distribution`, and the root of an old Cargo.lock
+        for name, text, blocked in (
+                ("uv.lock", uv_lock("reqeusts").replace("[[package]]", "[[distribution]]"), "pypi:reqeusts"),
+                ("Cargo.lock", "[root]".join(cargo_lock(("serde-jsonn", "1.0.0")).rsplit("[[package]]", 1)), "crates.io:serde-jsonn")):
+            with self.subTest(name=name):
+                self.stage(name, text)
+                self.assertIn(blocked, self.blocking(self.run_fast()[0]))
+
     def npm_lock(self, *entries, resolved=True):
         return json.dumps({"lockfileVersion": 3, "packages": {"": {}, **{
             f"node_modules/{name}": {"version": version, **({"resolved": (

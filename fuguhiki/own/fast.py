@@ -5,7 +5,8 @@ Three checks, nothing of the project run and nothing stored but the owner's acce
 - secrets: gitleaks over the staged diff, the project's own `.gitleaks.toml`, `.gitleaksignore` and `gitleaks:allow`
   switched off (`floor.gitleaks_command`, S13);
 - shell: shellcheck over each staged script, written out of the index into scratch; an error blocks, a warning prints;
-- packages: a staged `Cargo.lock`, `uv.lock`, `package-lock.json` or `go.sum` against HEAD's; a package it adds is
+- packages: a staged `Cargo.lock`, `uv.lock`, `package-lock.json` (or npm's other name for it, `npm-shrinkwrap.json`) or
+  `go.sum` against HEAD's; a package it adds is
   looked up on crates.io, PyPI or npm and blocks when the registry has no such name (npm: also its `0.0.1-security` placeholder,
   with or without a `.N` suffix, or no version left) or its first release is younger than MIN_AGE_DAYS, and a crates.io version it changes blocks when
   its publisher published no earlier version of that crate (D-124, D-125); an added package's staged version must
@@ -13,7 +14,8 @@ Three checks, nothing of the project run and nothing stored but the owner's acce
   keeps the package (D-141, S15). A Go module a `go.sum` adds or changes must be in Go's checksum database with the
   staged hash, and an added one must have been first seen there MIN_AGE_DAYS ago, by its record number against the
   first record of that day, which index.golang.org names (D-168). A name a staged `pyproject.toml` adds that no
-  `uv.lock` holds is looked up on PyPI as an added package with no version (D-169). Other lockfiles, and git or other
+  `uv.lock` holds is looked up on PyPI as an added package with no version (D-169). Other lockfiles, known here or only
+  named like one (D-300), and git or other
   registry sources, print "not vetted". crates.io is asked at most once a second, the answers that never change are
   cached in the store, and a commit needing more than CAP uncached lookups stops with exit 2 until `own fast --slow`
   fills the cache (D-127).
@@ -74,12 +76,10 @@ GO_SUMDB = "https://sum.golang.org/"     # the checksum database: a version's re
 GO_PROXY = "https://proxy.golang.org/"   # the module mirror: a module's tagged versions
 GO_INDEX = "https://index.golang.org/"   # the mirror's index: the versions it first saw since a time
 GO_HOSTS = (GO_SUMDB, GO_PROXY, GO_INDEX)
-VETTED = {"Cargo.lock": CRATES, "uv.lock": PYPI, "package-lock.json": NPM, "go.sum": GO}
-NOT_VETTED = (set(floor.LOCKFILES) | {"deno.lock", "go.work.sum"}) - set(VETTED) - {"go.mod"}   # go.sum holds what
-                                                                                                # go.mod requires
+VETTED = {"Cargo.lock": CRATES, "uv.lock": PYPI, "package-lock.json": NPM, "npm-shrinkwrap.json": NPM, "go.sum": GO}
 MANIFESTS = {"pyproject.toml": PYPI}   # names a manifest adds, vetted when no lockfile beside it holds them (D-169)
 MALICIOUS = {"Cargo.lock": ("crates.io", CRATES), "uv.lock": ("PyPI", PYPI), "package-lock.json": ("npm", NPM),
-             "go.sum": ("Go", GO)}
+             "npm-shrinkwrap.json": ("npm", NPM), "go.sum": ("Go", GO)}
 DATADOG = "DataDog/malicious-software-packages-dataset"
 DATADOG_DIRS = {"npm": NPM, "pypi": PYPI}   # the dataset's directory: registry (D-139, D-140)
 NAME_LISTS = {PYPI: "https://hugovk.dev/top-pypi-packages/top-pypi-packages.min.json",
@@ -164,6 +164,11 @@ def staged(top, env):
         if modes[1] != MODULE_MODE:
             (links if modes[1] == LINK_MODE else paths).append(path.decode("utf-8", "surrogateescape"))
     return base, paths, links
+
+
+def not_vetted(name):
+    """Whether a file of this name pins packages that no check here looks up (D-125, D-300). go.mod's are in go.sum."""
+    return name not in VETTED and name != "go.mod" and (name in floor.LOCKFILES or floor.other_lockfile(name))
 
 
 def linked_lockfiles(links):
@@ -435,7 +440,7 @@ def _npm_entries(text, each):
                     walk(pkg.get("dependencies"))
         walk(data.get("dependencies"))
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
-        raise FastError(f"cannot read a staged package-lock.json: {exc}") from None
+        raise FastError(f"cannot read a staged npm lockfile: {exc}") from None
 
 
 def _npm_sources(text):
@@ -564,12 +569,14 @@ def locked_files(registry, text):
 
 
 def _toml_packages(text):
+    """Each table of a Cargo.lock or a uv.lock that names a package, under whatever key it stands: uv takes `distribution`
+    for `package` too, and cargo the `[root]` of an old file (D-300)."""
     try:
         data = tomllib.loads(text) if text else {}
     except (tomllib.TOMLDecodeError, RecursionError) as exc:
         raise FastError(f"cannot read a staged lockfile: {exc}") from None
-    listed = data.get("package", [])
-    return [pkg for pkg in listed if isinstance(pkg, dict)] if isinstance(listed, list) else []
+    tables = [table for value in data.values() for table in (value if isinstance(value, list) else [value])]
+    return [table for table in tables if isinstance(table, dict) and "name" in table]
 
 
 def go_sum(text):
@@ -987,7 +994,7 @@ def changes(top, env, base, paths):
             work.extend(("added", MANIFESTS[name], n, set()) for n in sorted(added))
             notes.extend(more)
             continue
-        if name in NOT_VETTED:
+        if not_vetted(name):
             notes.append(f"not vetted: {rel} (no registry D-row for it, D-125)")
         if name not in VETTED:
             continue
@@ -1627,6 +1634,7 @@ def run(repo, accepted=None, get=None, now=None, cache=None, slow=False, sleep=t
         started = time.monotonic()
         base, paths, links = staged(top, env)
         out.hits.extend(linked_lockfiles(links))
+        out.notes.extend(f"not vetted: {rel} (a link, D-300)" for rel in links if not_vetted(pathlib.PurePosixPath(rel).name))
         out.times["index"] = time.monotonic() - started
         for part, step in (("secrets", lambda: secrets(top, env, scratch)),
                            ("shell", lambda: shell(top, env, paths, scratch)),
