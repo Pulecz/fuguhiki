@@ -12,6 +12,8 @@ Made with them: [blik](https://github.com/Pulecz/blik), a viewer for pictures an
 [vodlore](https://github.com/Pulecz/vodlore), a website from a streamer's videos |
 [stream_ride](https://github.com/Pulecz/stream_ride), a small game
 
+Mirror: [git.pulec.foo](https://git.pulec.foo/fuguhiki)
+
 It was vibecoded: pulec had it written by Claude Opus 5.6, Claude Opus 5.5 and Claude Opus 4.8, following
 llm_slop_rules. No human wrote it line by line. Treat it as potentially dangerous: it may contain hallucinated code.
 
