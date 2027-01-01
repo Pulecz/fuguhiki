@@ -4,6 +4,10 @@ Versions per DESIGN's scope ladder (D-105, amended by D-113: 0.2 the floor, 0.3 
 stamp, 0.5 the sweep by hand + fuzzing (D-115), 1.0.0 every Trust status row passes). `__version__` is also part
 of the review cache key (principle 7), so a bump re-reviews anything resumed from an older run.
 
+## 0.5.17 - 2027-01-01
+- The scripts copied from llm_slop_rules are those of 2.44.2, the version that has its stamp. Three weaknesses that the copy of
+  0.5.16 had are repaired in them. The program is the same (T-252).
+
 ## 0.5.16 - 2026-12-30
 - Two runs never make model calls at the same time, whatever project they are for: the second one says that another is at
   work and makes no call. The first call of a run with a limit has to fit by the average of earlier calls, where its prompt
