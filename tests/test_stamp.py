@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 from fuguhiki import cli, gitrange
@@ -450,6 +451,33 @@ class Stamp(Base):
         self.assertEqual(os.stat(self.st.root / "stamps").st_mode & 0o777, 0o700)
         self.assertEqual(status.status(self.st)["projects"][0]["stamp"], {"commit": self.head, "date": "2026-10-22"})
 
+    def test_a_row_that_waits_is_named(self):   # D-301
+        self.ready()
+        rows = {r["severity"]: r["id"] for r in self.st.findings("demo")}
+        text = stamp.make(self.st, self.prof, "HEAD", waits=[(rows["LOW"][:8], "a name is cut too late")])
+        self.assertEqual(text.splitlines()[-2], "# waits: LOW app/server.py: a name is cut too late")
+        self.assertEqual(tuple(tomllib.loads(text)), stamp.KEYS)
+        self.assertNotIn(SECRET_TEXT, text)
+        self.assertNotIn("synthetic: hardening", text)
+        (self.repo / stamp.FILE).write_text(text)
+        commit(self.repo, "auditer stamp")
+        self.assertEqual(stamp.verify(self.st, self.repo), [])
+        (self.repo / stamp.FILE).write_text(text.replace("too late", "in time"))
+        commit(self.repo, "another text")
+        self.assertEqual(stamp.verify(self.st, self.repo), ["the mac does not hold: the stamp was changed or made with another key"])
+
+    def test_only_an_accepted_low_row_waits_and_its_text_is_one_plain_line(self):   # D-301
+        self.ready()
+        rows = {r["severity"]: r["id"] for r in self.st.findings("demo")}
+        medium = self.finding("MEDIUM")
+        self.st.set_status("demo", medium, "accepted", "synthetic: memory only")
+        for row, text, why in ((rows["HIGH"], "x", "no accepted LOW"), (medium, "x", "no accepted LOW"), ("0" * 16, "x", "no accepted LOW"),
+                               ("", "x", "no accepted LOW"), (rows["LOW"], "", "one line"), (rows["LOW"], "a\nmac = 1", "one line"),
+                               (rows["LOW"], "caf\u00e9", "one line"), (rows["LOW"], "x" * 301, "one line")):
+            with self.subTest(text=text[:9], why=why), self.assertRaisesRegex(stamp.StampError, why):
+                stamp.make(self.st, self.prof, "HEAD", waits=[(row, text)])
+        self.assertFalse(stamp.stored(self.st, "demo", self.head).exists())
+
     def test_repo_with_no_code_stamped_with_zero_counts(self):
         self.sweep()
         self.reviewed(files=0)
@@ -527,6 +555,10 @@ class Verify(Base):
         self.assertEqual(main("stamp", "verify", "--repo", str(self.tmp)), 2)       # not a repo
         self.assertEqual(main("stamp", "verify"), 2)                                 # no --repo
         self.assertEqual(main("gate", "--profile", "demo", "--pin", self.head), 0)
+        low = next(r["id"] for r in self.st.findings("demo") if r["severity"] == "LOW")
+        self.assertEqual(main("stamp", "--profile", "demo", "--pin", self.head, "--waits", low, "x y"), 0)
+        self.assertIn("# waits: LOW app/server.py: x y\n", stamp.stored(self.st, "demo", self.head).read_text())
+        self.assertEqual(main("stamp", "--profile", "demo", "--pin", self.head, "--waits", "nothing", "x y"), 1)
         self.assertEqual(main("gate", "--profile", "demo"), 1)    # HEAD is now the stamp commit, never reviewed
 
 

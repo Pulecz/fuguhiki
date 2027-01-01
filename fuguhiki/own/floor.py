@@ -420,6 +420,13 @@ def other_lockfile(path):
     return name not in LOCKFILES and PINS.fullmatch(name) is not None
 
 
+def kind(path):
+    """How a printed line calls a lockfile: a name that only looks like a lockfile's is its author's text, and a session of a
+    model may read the line (D-065, D-302)."""
+    name = path.rsplit("/", 1)[-1]
+    return name if name in (*LOCKFILES, "deno.lock", "go.sum", "go.work.sum") else "another kind of lockfile"
+
+
 def missing_lockfiles(tree, left_out=()):
     """D-071: a manifest with no lockfile beside it or in a parent directory (a workspace root) is a finding; one under
     the profile's unbuilt lockfiles (`left_out`, D-224) is not, nor a pyproject.toml with nothing to lock (D-227)."""

@@ -4,6 +4,16 @@ Versions per DESIGN's scope ladder (D-105, amended by D-113: 0.2 the floor, 0.3 
 stamp, 0.5 the sweep by hand + fuzzing (D-115), 1.0.0 every Trust status row passes). `__version__` is also part
 of the review cache key (principle 7), so a bump re-reviews anything resumed from an older run.
 
+## 0.5.19 - 2027-01-01
+- The reviewer is shown each changed lockfile that the commit hook does not check, such as `bun.lock`, `yarn.lock` or
+  `poetry.lock`. 0.5.18 had taken four kinds away from it. Only `Cargo.lock`, `uv.lock`, `package-lock.json` and
+  `npm-shrinkwrap.json` are left out of a review (D-302).
+- A lockfile that was a link before counts as empty, so each package of the file that replaces it is checked. The same holds
+  for a `uv.lock` that is a link beside a changed `pyproject.toml` (D-302).
+- `own floor` calls a lockfile that it does not know "another kind of lockfile" and no longer prints its name (D-302).
+- `own stamp --waits ID TEXT` names a LOW finding that waits for the next version in the stamp. An older fuguhiki still verifies
+  such a stamp (D-301).
+
 ## 0.5.18 - 2027-01-01
 - `npm-shrinkwrap.json` is read like `package-lock.json`, by the commit hook, the scanners and the package reader. npm before
   version 12 takes it instead of the other when both are there (D-300).

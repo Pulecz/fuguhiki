@@ -4,7 +4,7 @@ Read, Grep and Glob over a copy of the tree at the range's head, inside the sand
 What the call may see is decided here. The copy is written from git objects (no checkout, no filter) and never holds
 the author's own account of the work: root Markdown other than README.md, `docs/`, `spikes/`, recorded bench results,
 and agent configuration (CLAUDE.md, AGENTS.md, `.claude/`) at any depth. The diff is read from git objects too, without
-the commit messages, the claims or the lockfiles (the floor's osv-scanner covers those). Licence text and unchanged
+the commit messages, the claims or the lockfiles that the commit hook checks (D-302). Licence text and unchanged
 copies of llm_vibecoding_standard's tooling are named, not shown (D-111). A diff over the cap is split at file
 boundaries; a single file over it is named for the reviewer to read in the copy. The open floor findings in the changed
 files ride along as hints. For a rewrite, the prototype's tree at its tag sits read-only beside the copy, claim-free the
@@ -50,8 +50,9 @@ READ_BY_A_BUILD = re.compile(r"(requirements|constraints)[\w.-]*\.txt|cmakelists
 RESULTS = (".json", ".jsonl")                # a claim under bench/results/ only: a package.json in docs/ is code
 AGENT_FILES = ("claude.md", "agents.md")
 LICENCE = re.compile(r"(?i)(licen[cs]e|copying)(-[a-z0-9+-]+(\.[0-9]+)*)?(\.(md|txt|rst))?")   # a dot before digits only
-# Lockfiles a person writes: osv-scanner matches their versions, and says nothing of an index URL or a `replace` (D-231).
-HAND_WRITTEN = ("requirements.txt", "go.mod")
+# The lockfiles no call shows: the commit hook looks up each package they add and where it comes from. Of any other kind
+# osv-scanner matches the versions at most, and says nothing of a URL, an index or a `replace` in it (D-231, D-302).
+READ_ELSEWHERE = ("Cargo.lock", "uv.lock", "package-lock.json", "npm-shrinkwrap.json")
 # llm_vibecoding_standard's tooling as each project copies it; a copy whose blob that repo holds is not reviewed (D-111).
 STANDARD_REPO = pathlib.Path(__file__).resolve().parents[3] / "llm_vibecoding_standard"
 STANDARD_TOOLING = ("standard.mk", "standard.just", "scripts/check-standard.sh", "scripts/commit-msg.sh")
@@ -83,8 +84,7 @@ def is_agent_config(path):
 
 
 def is_lockfile(path):
-    name = path.rsplit("/", 1)[-1]
-    return name in floor.LOCKFILES and name not in HAND_WRITTEN
+    return path.rsplit("/", 1)[-1] in READ_ELSEWHERE
 
 
 def is_licence(path):

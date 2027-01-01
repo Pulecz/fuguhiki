@@ -326,6 +326,17 @@ class Added(Base):
         later = self.commit({"{}": npm_lock(("left-pad", "1.3.0"))})     # the link stands as it was, its target is another
         self.assertEqual(reader.added(self.repo, linked, later), ([], said))
 
+    def test_a_link_is_no_old_lockfile(self):   # D-302: its blob is its target's name, and that can read as a lockfile
+        self.repo = self.tmp / "repo"
+        git(self.tmp, "init", "-q", str(self.repo))
+        (self.repo / "package-lock.json").symlink_to('{"dependencies": {"left-pad": {"version": "1.3.0"}}}')
+        git(self.repo, "add", "package-lock.json")
+        base = self.commit({"README.md": "x\n"})
+        (self.repo / "package-lock.json").unlink()
+        head = self.commit({"package-lock.json": npm_lock(("left-pad", "1.3.0"))})
+        found, notes = reader.added(self.repo, base, head)
+        self.assertEqual(([pkg.name for pkg in found], notes), (["left-pad"], {}))
+
     def test_the_packages_of_a_shrinkwrap_are_read(self):   # D-300
         self.repo = self.tmp / "repo"
         git(self.tmp, "init", "-q", str(self.repo))

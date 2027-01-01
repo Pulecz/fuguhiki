@@ -11,7 +11,7 @@ fuguhiki, a security second look at code that LLM coding sessions wrote: determi
 `claude -p` reviewer that never reads the author's claims, its findings kept in a private store on the user's
 machine. The code is written and tested in the owner's private lab repo; this repo is its public cut, synced from the
 lab (D-214, D-225).
-**Status (2027-01-01):** fuguhiki 0.5.18, the first public release. A release has fuguhiki's own stamp, `.auditer-stamp`,
+**Status (2027-01-01):** fuguhiki 0.5.19, the first public release. A release has fuguhiki's own stamp, `.auditer-stamp`,
 which `own stamp verify` checks against the history.
 
 ## Self-test (before the first edit of a session)

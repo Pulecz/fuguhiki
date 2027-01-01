@@ -19,8 +19,9 @@ Three checks, nothing of the project run and nothing stored but the owner's acce
   registry sources, print "not vetted". crates.io is asked at most once a second, the answers that never change are
   cached in the store, and a commit needing more than CAP uncached lookups stops with exit 2 until `own fast --slow`
   fills the cache (D-127).
-- known malicious: what a staged `Cargo.lock`, `uv.lock`, `package-lock.json` or `go.sum` adds or changes is looked up, offline,
-  in the `MAL-` entries of the floor's cached OSV databases, through an index rebuilt when a database changes (D-131),
+- known malicious: what a staged `Cargo.lock`, `uv.lock`, `package-lock.json`, `npm-shrinkwrap.json` or `go.sum` adds or
+  changes is looked up, offline, in the `MAL-` entries of the floor's cached OSV databases, through an index rebuilt when a
+  database changes (D-131),
   and in Datadog's malicious-packages names (npm, PyPI), fetched by hand with `own fast --fetch-datadog` (D-140).
 - look-alike names: an npm or PyPI package a staged lockfile adds blocks when its name is one or two letters off, an
   affix around, or a longer name around one of its registry's top names, and is not one itself; the lists are
@@ -182,6 +183,20 @@ def linked_lockfiles(links):
 def _blob(top, env, spec):
     result = _git(top, env, "cat-file", "blob", spec, check=False)
     return result.stdout if result.returncode == 0 else None
+
+
+def _is_link(top, env, rel, rev=None):
+    """Whether `rel` is a symbolic link at the commit `rev`, or in the index. Its blob is then its target's name, and a target can
+    be called like the text of a lockfile (D-302)."""
+    listing = ("ls-tree", "-z", "--full-tree", rev) if rev else ("ls-files", "-s", "-z")
+    return _git(top, dict(env, GIT_LITERAL_PATHSPECS="1"), *listing, "--", rel).stdout.startswith(LINK_MODE)
+
+
+def _old_text(top, env, base, rel):
+    """What the file `rel` holds at HEAD; "" when it is not there or a link."""
+    if base != "HEAD" or _is_link(top, env, rel, base):
+        return ""
+    return (_blob(top, env, f"{base}:{rel}") or b"").decode("utf-8", "replace")
 
 
 def _staged_blob(top, env, rel):
@@ -970,14 +985,14 @@ def manifest_added(top, env, base, rel):
     """({normal name: name}, notes) of what a staged pyproject.toml adds against HEAD's that the staged `uv.lock` beside
     it does not hold (D-169): a name a lockfile holds was vetted when the lockfile added it, or is in this pass."""
     try:
-        old = manifest_names((_blob(top, env, f"{base}:{rel}") or b"").decode("utf-8", "replace"))[0] \
-            if base == "HEAD" else {}
+        old = manifest_names(_old_text(top, env, base, rel))[0]
     except FastError:   # HEAD's file unreadable: every staged name counts as added, which looks up more, not less
         old = {}
     new, elsewhere = manifest_names(_staged_blob(top, env, rel).decode("utf-8", "replace"))
     folder = pathlib.PurePosixPath(rel).parent
-    lock = next((b for b in (_blob(top, env, f":0:{d / 'uv.lock'}")
-                             for d in (folder, *folder.parents)) if b is not None), b"")   # a workspace's is at its root
+    lock = next((b"" if _is_link(top, env, str(d / "uv.lock")) else b
+                 for d in (folder, *folder.parents)   # a workspace's is at its root
+                 for b in [_blob(top, env, f":0:{d / 'uv.lock'}")] if b is not None), b"")
     locked = {_normal(PYPI, n) for n in packages(PYPI, lock.decode("utf-8", "replace"))[0]}
     added = {k: v for k, v in new.items() if k not in old and k not in locked}
     return added, [f"not vetted: {rel} {name} ({why})" for name, why in sorted(elsewhere.items())]
@@ -999,16 +1014,14 @@ def changes(top, env, base, paths):
         if name not in VETTED:
             continue
         registry = VETTED[name]
-        old_blob = _blob(top, env, f"{base}:{rel}") if base == "HEAD" else None
-        new_blob = _staged_blob(top, env, rel)
+        old_text, new_text = _old_text(top, env, base, rel), _staged_blob(top, env, rel).decode("utf-8", "replace")
         if registry == GO:
-            found, more = go_changes(rel, (old_blob or b"").decode("utf-8", "replace"),
-                                     new_blob.decode("utf-8", "replace"))
+            found, more = go_changes(rel, old_text, new_text)
             work.extend(found)
             notes.extend(more)
             continue
-        old, _ = packages(registry, (old_blob or b"").decode("utf-8", "replace"))
-        new, elsewhere = packages(registry, new_blob.decode("utf-8", "replace"))
+        old, _ = packages(registry, old_text)
+        new, elsewhere = packages(registry, new_text)
         for other in sorted(elsewhere):
             notes.append(f"not vetted: {rel} {other} (not from {registry})")
         for pkg in sorted(new):
@@ -1089,8 +1102,7 @@ def _moved_files(top, env, base, paths):
         registry = VETTED.get(pathlib.PurePosixPath(rel).name)
         if registry not in (NPM, PYPI, CRATES):
             continue
-        old_text = (_blob(top, env, f"{base}:{rel}") or b"").decode("utf-8", "replace") if base == "HEAD" else ""
-        new_text = _staged_blob(top, env, rel).decode("utf-8", "replace")
+        old_text, new_text = _old_text(top, env, base, rel), _staged_blob(top, env, rel).decode("utf-8", "replace")
         moved = sorted(file_urls(registry, new_text) - file_urls(registry, old_text))
         hits += [Hit("package", f"{registry}:{name}", f"package: {rel} fetches {name} {version} from {url[:200]}, which is "
                                                       f"not {registry}'s file of that name and version")
@@ -1292,9 +1304,8 @@ def datadog_index(cache, registry):
     return index, str(record.get("fetched", ""))[:10]
 
 
-def _lock_versions(top, env, spec, registry):
-    """{name: set of versions} the lockfile blob `spec` (`:0:path` staged, `HEAD:path`) holds; {} when it is absent."""
-    text = (_blob(top, env, spec) or b"").decode("utf-8", "replace")
+def _lock_versions(registry, text):
+    """{name: set of versions} that a lockfile's text holds."""
     return npm_packages(text) if registry == NPM else packages(registry, text)[0]
 
 
@@ -1407,8 +1418,8 @@ def known_malicious(top, env, base, paths, osv_cache, datadog_cache=None, now=No
                         f"{rel} pins none (D-169)"), blocks=every))
             continue
 
-        old = _lock_versions(top, env, f"{base}:{rel}", registry) if base == "HEAD" else {}
-        for name, versions in sorted(_lock_versions(top, env, f":0:{rel}", registry).items()):
+        old = _lock_versions(registry, _old_text(top, env, base, rel))
+        for name, versions in sorted(_lock_versions(registry, _staged_blob(top, env, rel).decode("utf-8", "replace")).items()):
             for version in sorted(versions - old.get(name, set())):
                 for index, source in lists:
                     row = index.get(_normal(registry, name))
@@ -1582,8 +1593,8 @@ def lookalikes(top, env, base, paths, lists_cache, now=None):
         if registry not in (PYPI, NPM):
             continue
         added = sorted(manifest_added(top, env, base, rel)[0]) if file in MANIFESTS else \
-            sorted(set(_lock_versions(top, env, f":0:{rel}", registry)) -
-                   set(_lock_versions(top, env, f"{base}:{rel}", registry) if base == "HEAD" else {}))
+            sorted(set(_lock_versions(registry, _staged_blob(top, env, rel).decode("utf-8", "replace"))) -
+                   set(_lock_versions(registry, _old_text(top, env, base, rel))))
         if not added:
             continue
         if registry not in rules:

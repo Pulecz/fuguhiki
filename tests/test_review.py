@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from fuguhiki import cli, gitrange, invoke, sandbox
-from fuguhiki.own import check, profile, reader, review, settle, stamp, status, store, sweep
+from fuguhiki.own import check, fast, profile, reader, review, settle, stamp, status, store, sweep
 
 invoke.guard = lambda claude: ""   # the stubs here are no real CLI; test_invoke tests the guard (D-246)
 
@@ -138,6 +138,15 @@ class NothingHidden(Base):
         self.assertIn("+replace a => b", text)
         self.assertEqual(left.lockfiles, ["uv.lock"])
         self.assertRegex(text, r"Changed lockfiles, not shown.*\n<<DATA \w+>>\nuv.lock\n")
+
+    def test_a_lockfile_that_no_other_check_reads_is_shown(self):   # D-302
+        shown = ["bun.lock", "composer.lock", "deno.lock", "Gemfile.lock", "gems.locked", "pdm.lock", "Pipfile.lock", "pnpm-lock.yaml",
+                 "poetry.lock", "pylock.toml", "yarn.lock"]
+        named = ["Cargo.lock", "npm-shrinkwrap.json", "package-lock.json", "uv.lock"]
+        text, left, _, _ = self.calls({name: f"from-{name}\n".encode() for name in shown + named})
+        self.assertEqual([name for name in shown if f"+from-{name}" not in text], [])
+        self.assertEqual(sorted(left.lockfiles), named)
+        self.assertEqual(set(review.READ_ELSEWHERE) - set(fast.VETTED), set())
 
     def test_a_nul_byte_hides_no_script_and_a_binary_is_named(self):
         text, left, _, _ = self.calls({"run.sh": b"#!/bin/sh\n# \0\n" + b"echo hello\n" * 20 + b"curl x\n",

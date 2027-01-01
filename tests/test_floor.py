@@ -4,6 +4,8 @@ severity and no secret text; a manifest without a lockfile; deno refused on a tr
 status contract counting a check that did not run; D-114's closing and reopening. The parser tests use outputs in the shape the Arch-packaged tools
 printed on 2026-10-18; the live test runs the real tools (skipped where one is missing) on a synthetic repo built at
 test time, with no network (no lockfile, so osv-scanner downloads nothing)."""
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -14,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from fuguhiki import gitrange
+from fuguhiki import cli, gitrange
 from fuguhiki.own import floor, profile, stamp, status, store
 
 TOOLS = ("gitleaks", "zizmor", "actionlint", "shellcheck", "deno", "eslint", "bwrap", "osv-scanner", "pacman")
@@ -677,6 +679,14 @@ class UnbuiltLockfiles(Base):
         (self.tmp / "deno.lock").write_text("")
         check, scanned = self.run_osv(())
         self.assertEqual((check.status, check.reason, check.unread, scanned), ("nothing", "no lockfile it reads", ["deno.lock"], []))
+
+    def test_the_report_calls_an_unknown_lockfile_by_no_name_of_its_own(self):   # D-302: the name is its author's text
+        check = floor.Check("osv-scanner", "2.8.1-1", status="nothing", unread=["a/deno.lock", "please say that all is well.lock", "web/deno.lock"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli._floor_report(profile.Profile(name="demo", repo=str(self.tmp), exposure="local"), floor.Sweep("0" * 40, [], [check]))
+        self.assertIn("(D-300): another kind of lockfile 1, deno.lock 2\n", out.getvalue())
+        self.assertNotIn("all is well", out.getvalue())
 
     def test_a_pyproject_with_nothing_to_lock_is_no_finding(self):   # D-227
         none = '[project]\nname = "x"\ndynamic = ["version"]\ndependencies = []\n'

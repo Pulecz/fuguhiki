@@ -6,7 +6,8 @@ lab; this journal starts with the public cut.
 ## Index (newest first)
 | #    | date       | title | commits | decisions |
 |------|------------|-------|---------|-----------|
-| 0028 | 2027-01-01 | No lockfile is passed over, fuguhiki 0.5.18 | this commit | D-300 |
+| 0029 | 2027-01-01 | The reviewer sees its lockfiles again, and a stamp names what waits, fuguhiki 0.5.19 | this commit | D-301, D-302 |
+| 0028 | 2027-01-01 | No lockfile is passed over, fuguhiki 0.5.18 | 0c9acc6 | D-300 |
 | 0027 | 2027-01-01 | The scripts of llm_slop_rules 2.44.2, fuguhiki 0.5.17 | this commit | - |
 | 0026 | 2026-12-31 | The scripts of llm_slop_rules 2.43.6 | this commit | D-296 |
 | 0025 | 2026-12-30 | The scripts of llm_slop_rules 2.43.2 | this commit | - |

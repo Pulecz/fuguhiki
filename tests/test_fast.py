@@ -509,6 +509,25 @@ class Pass(unittest.TestCase):
             git(self.repo, "add", name)
         self.assertEqual(self.blocking(self.run_fast()[0]), ["npm:package-lock.json", "pypi:web/pyproject.toml"])
 
+    def test_a_link_at_head_is_no_old_lockfile(self):   # D-302: its blob is its target's name, and that can read as a lockfile
+        for name in ("package-lock.json", "web/package-lock.json"):
+            (self.repo / name).parent.mkdir(exist_ok=True)
+            (self.repo / name).symlink_to('{"dependencies": {"no-such-npm": {"version": "1.0.0"}}}')
+            git(self.repo, "add", name)
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "links")
+        for name in ("package-lock.json", "web/package-lock.json"):
+            (self.repo / name).unlink()
+            self.stage(name, self.npm_lock(("no-such-npm", "1.0.0")))
+        self.assertEqual(self.blocking(self.run_fast()[0]), ["npm:no-such-npm"] * 2)
+
+    def test_a_link_beside_a_manifest_holds_no_names(self):   # D-302
+        (self.repo / "web").mkdir()
+        (self.repo / "web/uv.lock").symlink_to('package = [{name = "reqeusts", version = "1.0"}]')
+        git(self.repo, "add", "web/uv.lock")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a link")
+        self.stage("web/pyproject.toml", '[project]\nname = "x"\ndependencies = ["reqeusts"]\n')
+        self.assertEqual(self.blocking(self.run_fast()[0]), ["pypi:reqeusts"])
+
     def test_an_npm_alias_is_vetted_under_its_own_name(self):
         self.stage("package-lock.json", json.dumps({"lockfileVersion": 1, "dependencies": {
             "left-pad": {"version": "npm:no-such-npm@1.0.0"}}}))

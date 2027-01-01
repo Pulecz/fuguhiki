@@ -6,7 +6,8 @@ is open at any severity. The stamp is a few `key = value` lines (counts and vers
 `mac`, an HMAC-SHA256 keyed by a secret in the private store, so only the owner's machine can make or check one. The
 project commits it alone as `.auditer-stamp`; `verify` reads it from the repo's git objects and holds it against the
 store's copy, and lets later commits touch only the stamp and `.release-check`, the rulings that release-check (the
-`release/` folder of llm_slop_rules) reads.
+`release/` folder of llm_slop_rules) reads. A LOW finding that the owner lets wait for the next version stands in the stamp
+as a comment above `mac`, with a text that its maker writes for it (D-301); nothing else of a finding is in there.
 """
 import collections
 import dataclasses
@@ -26,6 +27,7 @@ FORMAT = 1
 FILE = ".auditer-stamp"
 AFTER = (FILE, ".release-check")   # all a commit after the stamped one may touch (D-113)
 KEYS = ("format", "fuguhiki", "date", "project", "commit", "floor", "review", "fixed", "accepted", "open", "mac")
+WAITS_MAX = 300   # characters of a text that says what waits
 RELEASE_MODEL = "claude-opus-5-6"   # the only reviewer whose runs the gate counts (D-171, D-228)
 
 
@@ -304,15 +306,30 @@ def stored(st, name, sha):
     return st.root / "stamps" / name / f"{sha}.stamp"
 
 
-def make(st, prof, pin, today=None):
-    """The stamp text for `pin`, written to the store; refused unless the gate passes."""
+def waiting(st, name, waits):
+    """One comment line for each (finding id or its beginning, text) of `waits`: an accepted LOW row, by its file and the text
+    (D-301). The row's own reason stays in the store (D-065)."""
+    rows, lines = st.findings(name), []
+    for short, text in waits:
+        found = [r for r in rows if short and r["id"].startswith(short) and r["status"] == "accepted" and r["severity"] == "LOW"]
+        if len(found) != 1:
+            raise StampError(f"{short!r} names no accepted LOW finding of {name}, or more than one")
+        line = f"# waits: LOW {found[0]['file']}: {text}"
+        if not text.strip() or len(text) > WAITS_MAX or not (line.isascii() and line.isprintable()):
+            raise StampError(f"what waits is said in one line of plain ASCII, at most {WAITS_MAX} characters: {found[0]['id']}")
+        lines.append(line + "\n")
+    return "".join(lines)
+
+
+def make(st, prof, pin, today=None, waits=()):
+    """The stamp text for `pin`, written to the store; refused unless the gate passes. `waits`: see `waiting`."""
     sha, unmet, facts = gate(st, prof, pin)
     if unmet:
         raise StampError("the gate is not met:\n  " + "\n  ".join(unmet))
     values = {"format": FORMAT, "fuguhiki": __version__,
               "date": today or datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d"),
               "project": prof.name, "commit": sha, **facts}
-    body = "".join(f"{k} = {_toml(values[k])}\n" for k in KEYS[:-1])
+    body = "".join(f"{k} = {_toml(values[k])}\n" for k in KEYS[:-1]) + waiting(st, prof.name, waits)
     text = body + f'mac = "{_mac(_key(st, create=True), body)}"\n'
     path = stored(st, prof.name, sha)
     for d in (st.root / "stamps", path.parent):

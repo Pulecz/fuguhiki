@@ -213,6 +213,8 @@ def main(argv=None):
     sp.add_argument("--profile", help="profile name in the store (to make a stamp)")
     sp.add_argument("--pin", default="HEAD", help="the commit to stamp (default: HEAD)")
     sp.add_argument("--repo", help="with verify: the repo whose HEAD carries .auditer-stamp")
+    sp.add_argument("--waits", nargs=2, action="append", default=[], metavar=("ID", "TEXT"),
+                    help="name an accepted LOW finding in the stamp, by its file and this text; once for each (D-301)")
     sp.add_argument("--store", help="store directory (default: $XDG_STATE_HOME/fuguhiki/own)")
     fz = own_sub.add_parser("fuzz", help="by hand (D-123): the profile's cargo-fuzz targets in the sandbox, bench_kit's "
                             "marker before each; a crash is a finding, its reproducer in the store (D-122)")
@@ -352,7 +354,8 @@ def _floor_report(prof, done):
         if c.left_out:
             say(f"    left out, the profile's unbuilt_lockfiles (D-224): {', '.join(c.left_out)}")
         if c.unread:
-            say(f"    not scanned, lockfiles of a kind osv-scanner is not given (D-300): {', '.join(c.unread)}")
+            kinds = sorted(collections.Counter(floor.kind(path) for path in c.unread).items())
+            say(f"    not scanned, lockfiles of a kind osv-scanner is not given (D-300): {', '.join(f'{k} {n}' for k, n in kinds)}")
         if c.silenced:
             say(f"    told to be quiet by a comment on {c.silenced} line(s) of the tree (D-230)")
     closing = "statuses kept: a fork's are its workbench's (D-106)" if prof.fork else \
@@ -927,7 +930,7 @@ def _stamp(args):
                 say(f"gate: {line}", file=sys.stderr)
             say(f"{prof.name} at {sha[:12]}: gate {'not met' if unmet else 'met'}")
             return 1 if unmet else 0
-        print(stamp.make(st, prof, args.pin), end="")
+        print(stamp.make(st, prof, args.pin, waits=args.waits), end="")
         return 0
     except stamp.StampError as exc:
         say(f"fuguhiki: {exc}", file=sys.stderr)
